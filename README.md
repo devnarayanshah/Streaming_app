@@ -376,9 +376,10 @@ every push, pull request, and manual dispatch:
 
 - **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
 - **Server** — install, `bun run typecheck`, start the API and check `/health`
+- **Docker** — build both `production` images (no push)
 
-There is no image publishing or deploy step yet; the CI is just the checks
-that keep the dev branch green.
+There is no registry push or deploy step yet; the Docker job only proves the
+Dockerfiles still build.
 
 Run the same checks before pushing:
 
@@ -399,7 +400,7 @@ cd server && bun run typecheck
 - [x] Production profile with hardened standalone images
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres and Redis containers with persistence
-- [x] GitHub Actions CI for lint, typecheck, and build
+- [x] GitHub Actions CI for lint, typecheck, build, and Docker image builds
 
 **Next**
 

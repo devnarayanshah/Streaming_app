@@ -78,3 +78,33 @@ jobs:
           done
           echo "server did not become healthy" >&2
           exit 1
+
+  docker:
+    name: Docker (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [client, server]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: client
+            context: ./client
+            build_args: NEXT_PUBLIC_API_URL=http://localhost:8001
+          - name: server
+            context: ./server
+            build_args: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.name }} production image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          target: production
+          push: false
+          build-args: ${{ matrix.build_args }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

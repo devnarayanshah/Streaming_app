@@ -30,6 +30,7 @@ ports, so you can run either one — or both at once.
 - [Database and Redis](#database-and-redis)
 - [How the dev images work](#how-the-dev-images-work)
 - [Troubleshooting](#troubleshooting)
+- [CI/CD](#cicd)
 - [Roadmap](#roadmap)
 - [Production](#production)
 
@@ -368,6 +369,27 @@ allows 120 seconds for this.
 
 ---
 
+## CI/CD
+
+One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
+every push, pull request, and manual dispatch:
+
+- **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
+- **Server** — install, `bun run typecheck`, start the API and check `/health`
+- **Docker** — build both `production` images (no push)
+
+There is no registry push or deploy step yet; the Docker job only proves the
+Dockerfiles still build.
+
+Run the same checks before pushing:
+
+```bash
+cd client && bun run lint && bun run typecheck && bun run build
+cd server && bun run typecheck
+```
+
+---
+
 ## Roadmap
 
 **Done**
@@ -378,6 +400,7 @@ allows 120 seconds for this.
 - [x] Production profile with hardened standalone images
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres and Redis containers with persistence
+- [x] GitHub Actions CI for lint, typecheck, build, and Docker image builds
 
 **Next**
 
@@ -389,7 +412,7 @@ allows 120 seconds for this.
 - [ ] Player with watch progress and resume
 - [ ] Watch history and recommendations
 - [ ] Redis-backed sessions / job queues
-- [ ] Tests and CI
+- [ ] Automated tests
 
 **Later**
 

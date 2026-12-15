@@ -30,6 +30,7 @@ ports, so you can run either one — or both at once.
 - [Database and Redis](#database-and-redis)
 - [How the dev images work](#how-the-dev-images-work)
 - [Troubleshooting](#troubleshooting)
+- [CI/CD](#cicd)
 - [Roadmap](#roadmap)
 - [Production](#production)
 
@@ -368,6 +369,45 @@ allows 120 seconds for this.
 
 ---
 
+## CI/CD
+
+GitHub Actions workflows live in `.github/workflows/`.
+
+### CI (`ci.yml`)
+
+Runs on every push, pull request, and manual dispatch:
+
+- **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
+- **Server** — install, `bun run typecheck`, start the API and check `/health`
+- **Compose** — `docker compose --profile dev --profile prod config --quiet`
+- **Docker** — build both `production` image targets without pushing
+
+### Publish (`publish.yml`)
+
+Runs on pushes to `master`, tags matching `v*`, and manual dispatch. It builds
+the production images and pushes them to GHCR:
+
+- `ghcr.io/<owner>/streaming-app-client`
+- `ghcr.io/<owner>/streaming-app-server`
+
+Images get the branch name, semver tags, `sha-<short>`, and `latest` on
+`master`. It uses the built-in `GITHUB_TOKEN`, so no extra secrets are needed.
+
+Set a repository variable `PROD_NEXT_PUBLIC_API_URL` (Settings → Secrets and
+variables → Actions → Variables) to the public API URL that should be baked
+into the frontend image. It defaults to `http://localhost:8001`.
+
+### Local checks
+
+Run the same checks before pushing:
+
+```bash
+cd client && bun run lint && bun run typecheck && bun run build
+cd server && bun run typecheck
+```
+
+---
+
 ## Roadmap
 
 **Done**
@@ -378,6 +418,7 @@ allows 120 seconds for this.
 - [x] Production profile with hardened standalone images
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres and Redis containers with persistence
+- [x] GitHub Actions CI and image publishing to GHCR
 
 **Next**
 
@@ -389,7 +430,7 @@ allows 120 seconds for this.
 - [ ] Player with watch progress and resume
 - [ ] Watch history and recommendations
 - [ ] Redis-backed sessions / job queues
-- [ ] Tests and CI
+- [ ] Automated tests
 
 **Later**
 

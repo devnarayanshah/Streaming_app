@@ -371,33 +371,14 @@ allows 120 seconds for this.
 
 ## CI/CD
 
-GitHub Actions workflows live in `.github/workflows/`.
-
-### CI (`ci.yml`)
-
-Runs on every push, pull request, and manual dispatch:
+One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
+every push, pull request, and manual dispatch:
 
 - **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
 - **Server** — install, `bun run typecheck`, start the API and check `/health`
-- **Compose** — `docker compose --profile dev --profile prod config --quiet`
-- **Docker** — build both `production` image targets without pushing
 
-### Publish (`publish.yml`)
-
-Runs on pushes to `master`, tags matching `v*`, and manual dispatch. It builds
-the production images and pushes them to GHCR:
-
-- `ghcr.io/<owner>/streaming-app-client`
-- `ghcr.io/<owner>/streaming-app-server`
-
-Images get the branch name, semver tags, `sha-<short>`, and `latest` on
-`master`. It uses the built-in `GITHUB_TOKEN`, so no extra secrets are needed.
-
-Set a repository variable `PROD_NEXT_PUBLIC_API_URL` (Settings → Secrets and
-variables → Actions → Variables) to the public API URL that should be baked
-into the frontend image. It defaults to `http://localhost:8001`.
-
-### Local checks
+There is no image publishing or deploy step yet; the CI is just the checks
+that keep the dev branch green.
 
 Run the same checks before pushing:
 
@@ -418,7 +399,7 @@ cd server && bun run typecheck
 - [x] Production profile with hardened standalone images
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres and Redis containers with persistence
-- [x] GitHub Actions CI and image publishing to GHCR
+- [x] GitHub Actions CI for lint, typecheck, and build
 
 **Next**
 

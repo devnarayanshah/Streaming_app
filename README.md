@@ -1,13 +1,23 @@
 # Streaming App
 
-A self-hosted video streaming platform, currently in the scaffold phase.
+A self-hosted live streaming platform (Twitch/YouTube shape), currently in the
+scaffold phase.
 
-The repo is a two-service monorepo:
+The app is:
 
-- **`client/`** — Next.js 16 (App Router, Turbopack, Tailwind CSS 4)
-- **`server/`** — Elysia API running on Bun
-- **Postgres 17** — primary database
-- **Redis 7** — cache / queues / sessions (wired up next)
+- **`client/`** — Next.js 16 web app and player (App Router, Turbopack, Tailwind CSS 4)
+- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, playback info)
+- **Postgres 17** — durable state
+- **Redis 7** — live state, queues, pub/sub (wired up next)
+
+The media path adds dedicated pieces as we build it: MediaMTX for RTMP/SRT
+ingest, an FFmpeg worker for transcoding, and an origin server for HLS.
+Next.js and Elysia stay out of the media path — they do not ingest, transcode,
+or serve video segments.
+
+Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design
+and [docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md) for the codec/FFmpeg/HLS
+plan.
 
 Everything runs in Docker Compose. The `dev` profile gives you hot reload,
 healthchecks, and a small image that installs dependencies into a volume. The
@@ -15,7 +25,8 @@ healthchecks, and a small image that installs dependencies into a volume. The
 ports, so you can run either one — or both at once.
 
 > **Status:** early scaffold. The frontend is still the Create Next App screen
-> and the API only exposes `/` and `/health`. See [Roadmap](#roadmap).
+> and the API only exposes `/` and `/health`. See [Roadmap](#roadmap) and
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -30,6 +41,7 @@ ports, so you can run either one — or both at once.
 - [Database and Redis](#database-and-redis)
 - [How the dev images work](#how-the-dev-images-work)
 - [Troubleshooting](#troubleshooting)
+- [Streaming architecture](#streaming-architecture)
 - [CI/CD](#cicd)
 - [Roadmap](#roadmap)
 - [Production](#production)
@@ -171,7 +183,10 @@ Streaming_app/
 ├── docker-compose.yml          # dev + prod profiles, Postgres, Redis
 ├── Makefile                    # make dev / make prod shortcuts
 ├── .env.example                # copy to .env
-├── client/
+├── docs/
+│   ├── ARCHITECTURE.md         # system design, scaling, edge cases
+│   └── LIVE-PIPELINE.md        # codec/FFmpeg/HLS/player plan
+├── client/                     # Next.js web app + player
 │   ├── Dockerfile              # development / builder / production stages
 │   ├── docker-entrypoint.dev.sh# installs deps into the dev volume
 │   ├── app/                    # Next.js App Router
@@ -180,11 +195,14 @@ Streaming_app/
 │   │   └── globals.css
 │   ├── next.config.ts          # standalone output, Turbopack, Tailwind
 │   └── package.json
-└── server/
-    ├── Dockerfile              # development / production stages
-    ├── docker-entrypoint.dev.sh# installs deps into the dev volume
-    ├── src/index.ts            # Elysia entrypoint
-    └── package.json
+├── server/                     # Elysia.js control-plane API
+│   ├── Dockerfile              # development / production stages
+│   ├── docker-entrypoint.dev.sh# installs deps into the dev volume
+│   ├── src/index.ts            # Elysia entrypoint
+│   └── package.json
+├── media/                      # (planned) MediaMTX ingest config
+├── worker/                     # (planned) FFmpeg transcoder worker
+└── origin/                     # (planned) nginx/Caddy HLS origin
 ```
 
 ---
@@ -369,6 +387,37 @@ allows 120 seconds for this.
 
 ---
 
+## Streaming architecture
+
+Full design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Media/codec plan:
+[docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md). Short version:
+
+- **Next.js (`client/`)** — web app and player (`hls.js`, native HLS on Safari).
+- **Elysia (`server/`)** — control plane: stream creation, keys, lifecycle,
+  playback info. Never in the video path.
+- **MediaMTX** — ingest from OBS over RTMP/SRT, hooks on publish/unpublish.
+- **FFmpeg worker** — one supervised encoder per live session, writes an HLS
+  ladder (fMP4, 2s segments) to the origin disk.
+- **Origin + CDN** — nginx/Caddy serves the HLS files; a CDN sits in front in
+  production. Segments never go through the API.
+- **Postgres** — durable state (channels, streams, sessions, keys, webhooks).
+- **Redis** — live state, transcode job stream, presence, pub/sub.
+
+Two rules drive the design:
+
+1. **Keep the data plane independent of the control plane.** If the API,
+   Postgres, or Redis is down, ingest and existing playback keep working.
+   Stream lifecycle is repaired by webhooks + heartbeats + a reconciler.
+2. **Separate services by failure domain and scaling axis.** API is stateless,
+   workers are CPU/GPU-bound, MediaMTX is network-bound, origin is disk/egress-
+   bound. They scale and crash independently.
+
+Codec choices, the ABR ladder, a reference FFmpeg command, HLS/player rules,
+local OBS/FFmpeg testing, and the edge-case checklist are in
+[docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md).
+
+---
+
 ## CI/CD
 
 One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
@@ -401,25 +450,43 @@ cd server && bun run typecheck
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres and Redis containers with persistence
 - [x] GitHub Actions CI for lint, typecheck, build, and Docker image builds
+- [x] Architecture and live-pipeline design docs
 
-**Next**
+**Phase 1 — live source to browser**
 
-- [ ] CORS on the API so the browser can call it cross-origin
-- [ ] Database client, schema, and migrations (users, titles, episodes)
-- [ ] Auth and profiles
-- [ ] Media catalog, search, and detail pages
-- [ ] Video upload + transcoding worker (ffmpeg → HLS)
-- [ ] Player with watch progress and resume
-- [ ] Watch history and recommendations
-- [ ] Redis-backed sessions / job queues
-- [ ] Automated tests
+- [ ] MediaMTX in Compose (RTMP, SRT, HLS, HTTP hooks, metrics)
+- [ ] `POST /api/streams` with a temporary stream key and ingest URLs
+- [ ] MediaMTX auth hook against the Elysia API
+- [ ] Next.js watch page with hls.js (ABR, retries, muted autoplay)
+- [ ] Live/offline status from MediaMTX publish/unpublish hooks
+- [ ] Test with OBS and synthetic FFmpeg publishers
+
+**Phase 2 — transcode ladder and ABR**
+
+- [ ] `worker/` service with an FFmpeg supervisor and per-session jobs
+- [ ] 3–4 rendition HLS ladder, fMP4, 2s segments, atomic playlist writes
+- [ ] Origin server (nginx/Caddy) with CORS and cache headers
+- [ ] Quality selector, long-run soak test, FFmpeg crash recovery
+
+**Phase 3 — lifecycle and persistence**
+
+- [ ] Postgres schema and migrations (channels, streams, sessions, keys, webhook events)
+- [ ] Stream state machine with idempotent hooks, heartbeats, and a reconciler
+- [ ] Viewer status/counts via Redis (no DB writes per viewer)
+
+**Phase 4 — interactivity and low latency**
+
+- [ ] LL-HLS (or WebRTC if sub-second is a requirement)
+- [ ] Chat over WebSocket + Redis pub/sub
+- [ ] Signed playback tokens
 
 **Later**
 
-- [ ] Subtitles and audio tracks
-- [ ] Multi-user watch parties
-- [ ] Observability (logs, metrics, tracing)
-- [ ] Backups and restore drills
+- [ ] Auth, profiles, stream key UI, moderation
+- [ ] Recordings/VOD to MinIO/S3, thumbnails, clips
+- [ ] Catalog, search, watch history, recommendations
+- [ ] Subtitles, audio tracks, watch parties
+- [ ] GPU workers, CDN, autoscaling, observability, backups, load tests
 
 ---
 

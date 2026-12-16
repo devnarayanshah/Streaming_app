@@ -33,6 +33,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
 
 COPY --chown=bun:bun src ./src
+COPY --chown=bun:bun migrations ./migrations
 
 USER bun
 EXPOSE 8000

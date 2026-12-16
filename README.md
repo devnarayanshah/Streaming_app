@@ -422,6 +422,12 @@ Two rules drive the design:
    disk/egress-bound. Worker and origin scale together as a media node because
    they share local disk.
 
+**Why HLS and not WebRTC:** segments are cacheable files, so a CDN absorbs
+viewer traffic; WebRTC is a per-viewer SFU connection with TURN/SFU ops,
+simulcast transcoding, and no CDN caching. We use WebRTC only if sub-second
+interaction becomes a product requirement — see
+[docs/ARCHITECTURE.md §Why we are not using WebRTC for playback](docs/ARCHITECTURE.md#why-we-are-not-using-webrtc-for-playback).
+
 Codec choices, the ABR ladder, a reference FFmpeg command, HLS/player rules,
 local OBS/FFmpeg testing, and the edge-case checklist are in
 [docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md). Scaling out (ingest/media

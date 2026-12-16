@@ -917,11 +917,16 @@ should show up as VMAF/quality or CPU/bandwidth savings, not just vibes.
    separate TURN/SFU infrastructure; much harder to scale and operate than CDN
    HLS. Keep HLS as the default one-to-many path.
 
-### Should we use WebRTC?
+### Why we are not using WebRTC for playback
 
-Not by default for a Twitch/YouTube-shaped one-to-many platform. WebRTC is the
-right tool when the product requirement is **sub-second interaction**, not
-merely "live". Decide by latency target:
+**Decision:** HLS now, LL-HLS for low latency, no WebRTC for default
+one-to-many playback. WebRTC is the right tool when the requirement is
+**sub-second interaction**, not merely "live". Twitch’s public engineering
+docs describe the same default shape: RTMP/WebRTC ingest at the edge,
+transcoding, HLS playback, and a CDN/backbone — not WebRTC as the standard
+viewer transport.
+
+Decide by latency target:
 
 | If the requirement is... | Use |
 |---|---|

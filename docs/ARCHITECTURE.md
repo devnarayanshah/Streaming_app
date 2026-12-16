@@ -49,6 +49,37 @@ build them in the first milestone.
 | VOD/recording storage | **Object storage (MinIO locally, S3 in prod)** | Cheap, durable, lifecycle policies; metadata in Postgres | Storage work is deferred |
 | DB access | **Migrations + typed query layer (Drizzle or SQL)** | Schema changes are explicit; no ORM magic on hot paths | Pick at implementation time; not an architectural blocker |
 
+### Why we are not using WebRTC for playback
+
+**Decision:** deliver live video over **HLS** (and later **LL-HLS**), not
+WebRTC. WebRTC is for sub-second interactive use cases only, and would be
+added as an optional hybrid tier beside HLS, never as the default one-to-many
+path.
+
+The reason is scale and operational cost, not a dislike of the protocol:
+
+- HLS segments are static files. A CDN caches them and one origin fetch serves
+  many viewers. WebRTC is a per-viewer media connection through an SFU, often
+  with TURN; cost and connection state grow with the audience, and a CDN
+  cannot cache it.
+- Scaling WebRTC means a cluster of edge SFUs (plus cascading/TURN), a second
+  media system to operate alongside the HLS origin and worker.
+- UDP is blocked on some networks, so WebRTC needs TURN/TCP/TLS fallback.
+- One-to-many ABR over WebRTC needs simulcast/SVC layers. OBS over RTMP/SRT
+  does not provide those layers for free; the server has to produce them,
+  adding CPU/GPU cost.
+- WebRTC has its own codec path (H.264/VP8/VP9/AV1 + Opus) instead of the
+  H.264/AAC baseline, and browser playback is heavier on mobile devices than
+  native HLS/hardware pipelines.
+- Ordinary HLS (~6–12s) or LL-HLS (~2–5s) covers normal broadcast latency.
+  Paying WebRTC’s cost for viewers who do not need sub-second latency is a
+  bad trade.
+
+Revisit only if the product needs **sub-second** playback or two-way
+interaction (auctions, live betting, co-streaming, watch parties). The hybrid
+design and tradeoff table are in
+[PRODUCTION.md §14](PRODUCTION.md#why-we-are-not-using-webrtc-for-playback).
+
 ## System shape
 
 ```mermaid

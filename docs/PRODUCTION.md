@@ -201,6 +201,45 @@ env in dev); in-memory keys that vanish on API restart are a dev-only shortcut.
 | Secrets | Docker secrets / SOPS / cloud secret manager | Not in git, not in images. |
 | Image scanning | Trivy/Grype + SBOM | Add to CI before public deployment. |
 
+### Queue vs Pub/Sub vs leases vs outbox
+
+These solve different problems; do not substitute one for another:
+
+| Mechanism | Use it for | Not for |
+|---|---|---|
+| Postgres outbox | Recording a side effect (e.g. start transcode) in the same transaction as the state change; retryable dispatch | Delivering high-volume messages; a dispatcher claims rows and retries |
+| Redis Streams consumer group | Durable job commands (`transcode.start`, `session.stop`, later VOD/thumbnail jobs), pending-entry tracking, ACK, `XAUTOCLAIM`, replay | Ephemeral fanout; owning a multi-hour session by itself |
+| Worker lease + fencing token (Redis TTL and/or Postgres) | Ownership/heartbeat of a long-running session or attempt; stops stale workers writing to a new attempt | Job delivery or retry policy |
+| Redis Pub/Sub | Ephemeral fanout: chat across WebSocket nodes, live/offline events, cache invalidation, UI nudges | Anything that must survive a consumer disconnect or be retried |
+| Worker service (`worker/`) | Executor that consumes jobs, checks/holds a lease, runs FFmpeg, uploads VOD | Not a queue or broker itself |
+
+**Why Redis Streams now, not BullMQ or RabbitMQ:**
+
+- Redis is already in the stack. Streams works with standard Redis clients and
+  Bun, adds no new service, and fits the queue port for a future swap.
+- Live transcode jobs are long-running sessions (minutes to hours). The queue
+  message is only a **start command**; ownership lives in a lease + Postgres
+  session state + reconciler, not in a queue lock held for hours. That avoids
+  the classic long-job trap (visibility timeout/redelivery spawning a second
+  FFmpeg).
+- **BullMQ** is attractive for short jobs: retries/backoff, delayed/repeatable
+  jobs, flows, concurrency/rate limits, and dashboards (Bull Board). It is
+  Node-oriented (verify current Bun compatibility), and its lock/stalled-job
+  model needs lock renewal for long jobs. If we later want a batteries-included
+  queue for thumbnails/VOD packaging/notifications, add it behind the `Queue`
+  port as a separate job stream or switch the adapter; keep session leases as
+  the source of truth for FFmpeg ownership.
+- **RabbitMQ** is a good broker (ACK/requeue, dead-letter exchanges, per-message
+  TTL, quorum queues, multi-language clients, management UI) but adds
+  Erlang/another service to run and secure. Choose it when you need
+  multi-language consumers, complex routing, very high job throughput, or
+  broker isolation from Redis. At the scale of this platform, job starts are
+  not the bottleneck — media nodes and viewer egress are.
+- **Never use Pub/Sub for jobs.** It is fire-and-forget: no persistence, no
+  ACK, no retry, no backpressure. A worker that is offline or restarting misses
+  the message. Use Pub/Sub for chat/live notifications only; chat history
+  lives in Postgres, and stream lifecycle lives in Postgres + leases.
+
 ## 4. Production topology
 
 ### Single node (first deploy)

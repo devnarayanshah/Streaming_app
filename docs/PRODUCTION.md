@@ -818,3 +818,113 @@ drifting; do not build a framework up front.
   profile + pure arg builder.
 - Adding Kubernetes/microservices before measuring single-node and simple
   multi-node limits.
+
+## 14. Quality, latency, and compression
+
+The current baseline is chosen for compatibility, operability, and cost — not
+for maximum compression or minimum latency. That is the right default until
+Phase 2 works, then improvements should be driven by measurements on real
+content and hardware.
+
+### Where the latency comes from (2s HLS baseline)
+
+| Stage | Typical contribution | Lever |
+|---|---|---|
+| OBS capture/encode | 0.1–0.5s + wait for keyframe/GOP (up to 2s) | encoder/keyframe settings, low-latency tier with 1s GOP |
+| Ingest/network | 0.1–0.5s RTMP; SRT buffer depends on RTT/loss | SRT with tuned latency, good network path |
+| Probe/FFmpeg startup | ~0.2–1s until first IDR/segment | preflight `ffprobe`, warm worker, source GOP alignment |
+| Segment/playlist wait | segment duration (2s) | 1s segments or LL-HLS partial segments |
+| Player live-edge buffer | 2–3 segments (4–6s) + decode buffer | `liveSyncDurationCount` 1–2, drift/rate correction |
+| CDN cache miss | one origin round trip | CDN edge caching, origin locality |
+
+Total glass-to-glass is roughly **8–12s** with 2s segments and a 2–3 segment
+buffer. Tuned classic HLS (1s segments, 1–2 segment buffer) lands around
+**4–7s**; LL-HLS **2–5s**; WebRTC **0.3–1s**. Each step trades compression
+efficiency, request volume, operational complexity, and device support.
+
+### Compression and encoder quality
+
+- **Stay on H.264 High 8-bit 4:2:0 + AAC-LC for the baseline.** It is the only
+  combination that plays everywhere. Do not ship HEVC-only or AV1-only.
+- **Preset/encoder choice is a real quality lever.** `veryfast` is the
+  CPU-conscious default; `faster`/`medium` (or hardware NVENC `p4`/`p6`/`p7`
+  on modern cards) can give meaningfully better compression at the same
+  quality. Benchmark on the actual CPU/GPU, content, and target bitrates.
+- **CBR-like vs capped CRF/VBV.** Fixed bitrates are predictable for ABR/CDN;
+  capped quality mode (`-crf N -maxrate ... -bufsize ...`, no fixed `-b:v`)
+  can look better on easy content and still cap spikes. Compare on real clips
+  before choosing; keep `AVERAGE-BANDWIDTH` accurate either way.
+- **Closed GOP + forced IDR** at segment boundaries keeps ABR switching clean:
+  e.g. `-forced-idr 1` with `-x264-params open-gop=0:scenecut=0` (verify with
+  your FFmpeg build and CI command test). Keep 2s IDR alignment across all
+  renditions. Do not use `-tune zerolatency` for normal HLS; B-frames/lookahead
+  buy quality for ~0.1s of latency.
+- **Ladder tuning:** 3–4 rungs is usually enough; each extra rung costs
+  encode CPU and makes QA harder. The sample ladder is a starting point — 720p60
+  at 3000k is marginal for high-motion games, 480p/360p may be generous or
+  tight depending on content. Tune from measurements; never upscale; cap at
+  source resolution/fps.
+- **Optional top-rung passthrough:** if OBS already sends conforming H.264 High
+  8-bit yuv420p + AAC-LC with a strict 2s closed GOP, copying the top rendition
+  and transcoding only lower rungs saves roughly 25–40% of encode CPU and avoids
+  double compression. Caveats: source quality is now the top rung, IDR
+  timestamps must align with lower rungs, and malformed/odd sources must fall
+  back to full transcode. Make it a profile option, not the default until
+  verified.
+- **Audio:** AAC-LC 128k stereo 48 kHz is the universal baseline; don't drop
+  below ~96–128k for music/game audio. Opus is for WebRTC only. Single-pass
+  `loudnorm` can pump or add startup delay; compare with limiter/simple gain or
+  `dynaudnorm` on real speech/music. Target about -14 LUFS, true peak around
+  -1.5 dBTP.
+- **HEVC** saves roughly 30–40% bitrate and is strongest on Apple/Safari, but
+  Chrome/Edge/Firefox support is hardware/OS-dependent and licensing/patent
+  burdens remain. Only add as an optional fMP4 variant with H.264 fallback and
+  capability selection after testing on target devices.
+- **AV1** saves roughly 30–50% vs H.264 with SVT-AV1 or hardware AV1, but live
+  encode cost and decode support are uneven (Safari/older mobile especially).
+  Treat it as a later optional high-efficiency rung/VOD experiment, not the
+  default live ladder.
+- **HDR/10-bit/4:4:4** stay out of the baseline: tone-map HDR to SDR or reject;
+  4:2:0 8-bit is required for broad browser/hardware decode. Screen/text
+  content suffers from 4:2:0 chroma blur — give it more bitrate or an AV1 rung
+  later rather than changing subsampling.
+- **Per-title encoding** is worthwhile for VOD (compute a ladder from each
+  title's complexity), not for live Phase 2. Live can vary the profile from the
+  `ffprobe` result (resolution/fps/audio) and later a channel content tag.
+
+**Measure, don't guess:** build a small quality lab with representative clips
+(high-motion game, IRL/camera, screen/text, low light, music) and compute VMAF
+(`libvmaf`) plus human review at target bitrates/presets. Track rebuffer ratio,
+startup time, and ABR switches from player telemetry. Compression changes
+should show up as VMAF/quality or CPU/bandwidth savings, not just vibes.
+
+### Latency upgrade path
+
+1. **Baseline HLS (Phase 2):** 2s fMP4 segments, `liveSyncDurationCount` 2–3.
+   ~8–12s glass-to-glass. Most compatible and cheapest.
+2. **Tuned HLS:** 1s segments and `liveSyncDurationCount` 1–2 with live-edge
+   drift correction. ~4–7s; more playlist/segment requests and more keyframes
+   (slight compression/bandwidth overhead).
+3. **LL-HLS (Phase 4):** 1s segments with 0.2–0.5s partial segments, blocking
+   playlist reload/preload hints, HTTP/2 or HTTP/3. Needs a packager that emits
+   the LL-HLS tags (MediaMTX/OvenMediaEngine/dedicated packager), CDN support
+   for forwarding `_HLS_*` query parameters/blocking requests to origin, and
+   fast origin/TTFB. Player uses hls.js `lowLatencyMode` / native Safari LL-HLS.
+   ~2–5s. Flipping `lowLatencyMode: true` against non-LL-HLS manifests does
+   nothing useful.
+4. **WebRTC (only if needed):** <1s for auctions, real-time interaction, or
+   watch-party style experiences. Requires SFU/simulcast (or SVC), Opus, and
+   separate TURN/SFU infrastructure; much harder to scale and operate than CDN
+   HLS. Keep HLS as the default one-to-many path.
+
+### Bottom line
+
+- **Broad compatibility + easy ops:** current baseline is the right starting
+  point.
+- **Better quality per bit:** tune presets/encoders, capped quality mode,
+  closed GOP, top-rung passthrough, and optional HEVC/AV1 variants with H.264
+  fallback — after measuring VMAF and real playback.
+- **Lower latency:** LL-HLS is the sensible upgrade for 2–5s; WebRTC only if
+  sub-second is a product requirement.
+- There is no universal "best"; pick latency target, device support, and CDN
+  budget, then tune against measurements.

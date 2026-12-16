@@ -128,7 +128,12 @@ Notes:
   conditional map for this; build the command from the probe result.
 - **No `-tune zerolatency`:** for 2s HLS segments it mostly sacrifices
   compression efficiency (no B-frames/lookahead) without buying meaningful
-  latency. Benchmark normal `veryfast` first.
+  latency. Benchmark normal `veryfast` first. For clean ABR switching add
+  closed-GOP/forced-IDR options (`-forced-idr 1`,
+  `-x264-params open-gop=0:scenecut=0`) once verified in CI.
+- **Quality tuning:** preset, capped-CRF vs CBR, top-rung passthrough, ladder
+  bitrates, HEVC/AV1 fallback, VMAF measurement, and the latency upgrade path
+  are covered in [PRODUCTION.md §14](PRODUCTION.md#14-quality-latency-and-compression).
 - **`temp_file`** makes FFmpeg write playlists/segments under temporary names
   and rename them, so viewers never read a partial file. It does not clean up
   old segments.

@@ -917,6 +917,63 @@ should show up as VMAF/quality or CPU/bandwidth savings, not just vibes.
    separate TURN/SFU infrastructure; much harder to scale and operate than CDN
    HLS. Keep HLS as the default one-to-many path.
 
+### Should we use WebRTC?
+
+Not by default for a Twitch/YouTube-shaped one-to-many platform. WebRTC is the
+right tool when the product requirement is **sub-second interaction**, not
+merely "live". Decide by latency target:
+
+| If the requirement is... | Use |
+|---|---|
+| Watch a broadcast with normal chat; 6–12s delay is fine | HLS + CDN |
+| Low-latency broadcast, ~2–5s | LL-HLS + CDN (preferred upgrade) |
+| Sub-second playback, auctions, live betting, co-streaming, watch parties, two-way interaction | WebRTC SFU (+ HLS fallback) |
+| Browser-based publishing without OBS/RTMP | WHIP ingest to MediaMTX/SFU; still deliver HLS to viewers unless they need sub-second |
+
+**Why WebRTC is not automatically better for live streaming:**
+
+- **Scale/cost:** HLS segments are static files cached by a CDN; one origin
+  fetch serves millions of viewers. WebRTC has a per-viewer connection through
+  an SFU and often TURN relay; CPU, bandwidth, and connection state grow with
+  viewers. Scaling means a cluster of edge SFUs/cascading, not just a bigger
+  CDN contract.
+- **No CDN caching:** WebRTC media is real-time per-connection. You cannot put
+  Cloudflare/Bunny/Fastly in front of it the way you can with HLS segments.
+- **Network/ops:** UDP may be blocked on corporate/mobile networks, requiring
+  TURN/TCP/TLS fallback. SFU/TURN clusters, ICE, certificates, and monitoring
+  are a separate operational surface from the HLS origin.
+- **Quality behavior:** WebRTC adapts in real time with congestion control and
+  jitter buffers; it prioritizes staying low-latency over buffering through
+  hiccups. One-to-many quality/ABR at scale requires simulcast/SVC layers;
+  OBS publishing over RTMP/SRT doesn't give you browser simulcast for free —
+  the server must transcode/produce layers, adding CPU/GPU cost.
+- **Device/battery:** HLS uses platform hardware pipelines (especially
+  Safari/iOS); WebRTC in browsers is heavier and behaves differently across
+  devices/background tabs.
+- **Codecs are separate:** HLS keeps H.264/AAC; WebRTC usually uses
+  H.264/VP8/VP9/AV1 + Opus. Adding WebRTC does not remove the H.264 baseline;
+  it adds another delivery path.
+
+**If we do add WebRTC, do it as a hybrid tier:**
+
+1. Keep HLS/LL-HLS as the default playback path and fallback. `playback`
+   returns capabilities: `{ hlsUrl, webrtc? }`; player chooses WebRTC only when
+   the stream/product allows it and connection succeeds; otherwise falls back
+   to HLS.
+2. Use a real SFU (e.g. LiveKit/mediasoup/Janus/Pion; OvenMediaEngine if we
+   also want its LL-HLS/WebRTC origin) with simulcast layers and TURN
+   (coturn) for restricted networks. MediaMTX's built-in WebRTC/WHEP is fine
+   for dev/small audiences, but not the production scale-out answer.
+3. Publish flow: OBS RTMP/SRT → ingest → transcode/package to simultaneous
+   HLS ladder + SFU simulcast layers (or OBS WHIP for browser publishers).
+   Auth via short-lived join tokens; same session/lifecycle control plane.
+4. Test UDP-blocked networks, mobile Safari/Chrome, SFU node failure, TURN
+   fallback, and viewer fanout load before making it the default.
+
+So: choose WebRTC only if sub-second is a real requirement. Otherwise LL-HLS
+is the better balance of latency, quality, CDN scale, and maintainability for
+this platform.
+
 ### Bottom line
 
 - **Broad compatibility + easy ops:** current baseline is the right starting

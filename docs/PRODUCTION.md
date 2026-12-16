@@ -259,16 +259,19 @@ Key multi-node rules:
   reaches.
 - **Media nodes (worker + origin):** consume jobs from Redis Streams, read
   from the assigned ingest node over the private network (RTSP/SRT), and write
-  to local NVMe served by the origin on the **same node**. Scale by queue
-  depth; admission control when workers saturate. Never schedule a worker job
-  to write to another node's origin over NFS.
-- **Origin affinity:** live segments live on one media node's local NVMe. The
-  playback URL points at that node's origin (through the CDN). Store
-  `session → media node` in Postgres/Redis. If the node dies, the session is
-  restarted on another media node with a new session/attempt path and playback
-  info is updated; players reload and old paths are retained briefly. Do not
-  try to share local disk between workers and origins over NFS for the hot
-  path.
+  to local NVMe served by the origin on the **same node**. Each node registers
+  its capacity (CPU/GPU/disk/active streams) and heartbeats; a session is
+  placed only on a node with free capacity. Scale by adding media nodes;
+  admission control rejects/delays jobs when all nodes are saturated. Never
+  schedule a worker job to write to another node's origin over NFS.
+- **Origin affinity + CDN routing:** live segments live on one media node's
+  local NVMe. The playback URL points at that node's origin through a
+  node-specific CDN hostname or CDN rule (CDN cannot pull a session from an
+  arbitrary node). Store `session → media node` in Postgres/Redis. If the node
+  dies, the session is restarted on another media node with a new
+  session/attempt path and playback info is updated; players reload and old
+  paths are retained briefly. Do not try to share local disk between workers
+  and origins over NFS for the hot path.
 - **Control plane placement state** is in Postgres/Redis; workers and origins
   are disposable.
 - **Drains:** workers stop claiming new jobs and finish current sessions;
@@ -636,3 +639,143 @@ new publishes with a clear error rather than degrading everyone.
 - No Kubernetes/microservices before single-node Compose + CDN is exhausted.
 - No auth/moderation/recommendations before live playback works; keep the hooks
   in the design but do not build them first.
+
+## 13. Scaling out and modifying the system
+
+The system scales by adding copies of three things — ingest nodes, media
+(worker+origin) nodes, and CDN capacity — and changes at a few explicit seams
+instead of rewiring services. The same code paths work on one node and on a
+multi-node cluster; only placement, node addresses, and config change.
+
+### What scales, and on what signal
+
+| Layer | Scaling unit | Signal | Mechanism |
+|---|---|---|---|
+| API | stateless container | p95/requests | Replicas behind a load balancer; no session state in process memory |
+| Postgres | primary + pooler (replica later) | connections/QPS/read load | PgBouncer, read replica for catalog, no per-viewer/per-segment writes |
+| Redis | queue/state instance | memory/lag | explicit TTLs; separate cache instance if needed; Sentinel/Cluster later |
+| Ingest | MediaMTX node | publish bandwidth/stream count | Add nodes behind an L4 LB/anycast VIP; health checks; auth hook validates placement |
+| Media | worker + origin pair with local NVMe | queue depth, CPU/GPU, disk, origin egress | Add media nodes; dispatcher places sessions on a node with capacity; CDN routes to that node |
+| Delivery | CDN | viewer egress | CDN absorbs viewer traffic; multi-CDN only if needed |
+| VOD | object storage | stored bytes/requests | S3/R2/MinIO lifecycle policies, independent of live nodes |
+
+**Scale path:**
+
+1. **One node** — everything in Compose. Enough for dev and a small private
+   deployment; the media node and control plane happen to share a host.
+2. **Split roles** — move MediaMTX to ingest node(s), worker+origin to media
+   node(s), API/Postgres/Redis to a control node. Same images, different env
+   and placement records.
+3. **CDN + origin routing** — CDN in front; viewer traffic never reaches the
+   API or a public origin.
+4. **Horizontal media nodes** — add nodes as queue depth/capacity grows.
+   Optionally add a GPU media-node pool selected by transcode profile.
+5. **Multi-region** — only after one region is saturated: regional ingest/media
+   nodes with GeoDNS/anycast, CDN regional edges, and a deliberate decision
+   about replicated vs per-region control planes, chat, and VOD storage.
+
+### Scheduling and origin routing (the multi-node details)
+
+- **Node registry:** each ingest/media node heartbeats into Redis and/or a
+  `media_nodes` table: `node_id`, role/capabilities (CPU cores, GPU, max
+  streams), origin hostname, active sessions, disk free, last heartbeat.
+- **Session placement:** the outbox dispatcher/scheduler picks a healthy media
+  node with capacity for the profile; the transcode job carries
+  `session_id`, `attempt`, `node_id`, and `profile_version`. A lease is fenced
+  to that owner. If the node dies, lease expiry lets the reconciler place a new
+  attempt on another node and update playback info.
+- **CDN origin routing:** a single fixed origin hostname cannot pull a session
+  from whichever media node owns it. Because playback info is resolved per
+  session at watch time, return a node-specific CDN hostname or use CDN routing
+  rules keyed by session/attempt path. For a small cluster, a thin origin
+  gateway that maps session prefix → healthy media node is fine (CDN only hits
+  it on cache misses). Origin stays private either way.
+
+### How to change common things
+
+| Change | Where it lives | What else is affected |
+|---|---|---|
+| Ladder/bitrates/presets/segment duration | Versioned transcode profile config in `worker/` (schema-validated at startup) | Worker tests; `profile_version` recorded on session; player reads manifest |
+| Add/remove a rendition | Profile + manifest generator | `ffprobe`/args tests, player quality list comes from `hls.levels`; no API change |
+| Switch codec/encoder (e.g. NVENC) | Profile `encoder` field + node capabilities/placement | Same fMP4/CMAF outputs; benchmark/quality tests; no player change for H.264/AAC |
+| Add ingest protocol (e.g. WHIP) | MediaMTX config, auth hook action, ingest URL builder | Worker still reads RTSP/SRT from MediaMTX; control plane mostly unchanged |
+| LL-HLS | Add a packager/remux seam after encode; manifest writer + origin rules | Player config/flags and latency tests; keep HLS fallback; still same fMP4 encode |
+| WebRTC | Separate media path (WHIP + SFU) alongside HLS | Do not fork the HLS worker; only add a new delivery service when sub-second is required |
+| Swap job queue (Redis Streams → NATS/SQS) | `Queue` port used by API dispatcher + worker (`enqueue`, `claim`, `lease`, `ack`, `nack`) | Outbox stays in Postgres; add contract tests for the adapter |
+| Change VOD storage | `Storage` port in worker (`put`, `finalize`, `delete`) | Local MinIO vs R2/S3 config; live origin unaffected |
+| Add auth/accounts | API middleware + `channels.owner_id`; keys are already channel-scoped | Hooks and media services stay unchanged; key UI uses rotate/revoke endpoints |
+| Add playback auth | API mints signed cookies/tokens; CDN validates | Player token refresh; origin still serves static files with CORS rules |
+| Change DB/query layer | Repository modules + migrations; keep state machine pure | Domain tests; expand/contract migrations; no media changes |
+| Redesign player/UI | Typed `PlaybackInfo` contract + isolated `useHlsPlayer` hook | Media pipeline unchanged; `hls.js` stays behind one component boundary |
+| Add chat/analytics | Separate endpoints/service via Redis pub/sub; analytics ingest endpoint | Never touches media path; viewer presence uses Redis TTL buckets |
+
+### Suggested module seams in code
+
+```
+server/src/
+  channels/      channel + stream key domain, hashing/rotation
+  streams/       stream metadata, sessions, state machine (pure transitions)
+  playback/      playback info resolution (offline/live URL, token/config hints)
+  hooks/         signed hook verification, dedupe, event handling
+  outbox/        outbox writer + dispatcher
+  queue/         Queue port + Redis Streams adapter
+  reconciler/    periodic drift repair, lease reclamation
+  auth/          middleware (later), shared internal HMAC auth
+
+worker/src/
+  lease/         lease renew, fencing checks, graceful release
+  probe/         ffprobe preflight and capability normalization
+  ladder/        pure selectLadder(probe, profile)
+  ffmpeg/        pure buildFfmpegArgs(...), process-group supervisor
+  playlist/      worker-generated master playlist, atomic writes
+  uploader/      continuous VOD segment upload (Storage port)
+  reaper/        segment/attempt/session cleanup, disk watermark
+
+client/
+  app/watch/[id]/           page + playback status
+  components/player/        one HLS boundary (hls.js + native fallback)
+  lib/api/                  typed API client
+```
+
+Add a shared contract package only when client/server/worker types start
+drifting; do not build a framework up front.
+
+### Rules that keep the codebase easy to modify
+
+- **Pure logic first:** `selectLadder(probe, profile)`,
+  `buildFfmpegArgs(source, profile, paths)`, `buildMasterPlaylist(...)`,
+  `nextState(current, event)` are plain functions with unit tests. Route
+  handlers and process code stay thin.
+- **Ports/adapters only around volatile choices:** queue, object storage,
+  packager, auth provider, clock/IDs. Do not abstract basic CRUD or invent a
+  plugin system for everything.
+- **Version the config and contracts:** transcode profile version in job and
+  session records; event payload versions; API request/response schemas in
+  Elysia/TypeBox; migrations expand/contract.
+- **Validate config at startup:** profile schema, required env, paths, disk
+  threshold. Fail fast instead of half-working in production.
+- **Test each seam in CI:** real FFmpeg command test, state machine, playlist
+  parser, queue/storage adapter contract tests, synthetic end-to-end publish →
+  transcode → playback, failure injection (FFmpeg kill, lease expiry, Redis/API
+  outage).
+- **Observability before optimizations:** session/attempt/request IDs in logs
+  and traces; metrics for queue age, restart loops, disk, rebuffer; synthetic
+  canary so changes are measurable.
+- **Keep deployables few:** stateless API, one worker/origin image per media
+  node, one ingest image. Split a service when a failure or scaling axis
+  actually demands it, not before. Kubernetes comes after Compose + CDN + a
+  node registry are genuinely the bottleneck.
+
+### Pitfalls to avoid while scaling
+
+- CDN configured with one fixed origin while sessions live on many media
+  nodes; route per-session or use a thin origin gateway.
+- Holding state in API process memory or a local file; use Postgres/Redis and
+  node-local disk only for the media node's segments.
+- Per-viewer/per-segment DB writes; Redis pub/sub used as a durable queue;
+  Redis logical DBs treated as independent eviction policies.
+- NFS between worker and origin, or one shared disk across media nodes.
+- Hardcoding the ladder/FFmpeg argv across files instead of one validated
+  profile + pure arg builder.
+- Adding Kubernetes/microservices before measuring single-node and simple
+  multi-node limits.

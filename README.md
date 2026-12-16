@@ -424,7 +424,10 @@ Two rules drive the design:
 
 Codec choices, the ABR ladder, a reference FFmpeg command, HLS/player rules,
 local OBS/FFmpeg testing, and the edge-case checklist are in
-[docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md).
+[docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md). Scaling out (ingest/media
+nodes, placement, CDN origin routing) and how to modify common parts (ladder,
+codecs, queue, storage, LL-HLS) are in
+[docs/PRODUCTION.md §13](docs/PRODUCTION.md#13-scaling-out-and-modifying-the-system).
 
 ---
 

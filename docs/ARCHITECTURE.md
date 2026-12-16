@@ -229,6 +229,14 @@ hardware:
 - **Media nodes:** worker and origin scale together on one machine with local
   NVMe. Origin egress bandwidth and disk IOPS are the bound; a separate worker
   node writing to another origin over NFS is not supported in the hot path.
+  Nodes register capacity/health in Redis/Postgres; the dispatcher places each
+  session on a media node with room, and leases are scoped to that node.
+- **CDN origin routing:** a single fixed origin hostname cannot pull a session
+  from whichever media node owns it. Because playback info is resolved per
+  session at watch time, point the session URL at a node-specific CDN hostname
+  or use CDN rules that route by session path to the right origin. For a small
+  cluster, a thin origin gateway that maps session prefix → healthy media node
+  also works (CDN only reaches it on cache misses).
 - **Ingest:** MediaMTX is lightweight; one node handles many streams, bounded
   mostly by bandwidth and the transcode workers behind it. Scale ingest
   separately via an L4 LB/anycast VIP or DNS failover; OBS reconnecting to a
@@ -367,6 +375,8 @@ should become an integration test or a runbook item as the feature lands.
   from the evicted live window.
 - Streaming keys survive API restarts; rotation/revocation kills active
   sessions. Key in ingest path/argv is redacted from logs.
+- Multi-node scheduling: media node full/offline, session placement, lease
+  reassignment, and CDN origin routing to the owning node.
 - Viewer counts: approximate, bounded memory (TTL buckets/sliding sets),
   never a DB write per heartbeat.
 - Rate limits and abuse: per-key/per-IP limits at API and ingest; cap stream

@@ -2,7 +2,8 @@
 
 Concrete plan for Phases 1–2: getting OBS → ingest → HLS → browser player
 working, then adding a transcode ladder and ABR. System-level design lives in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+[ARCHITECTURE.md](ARCHITECTURE.md); the end-to-end production build plan
+(including codec policy) lives in [PRODUCTION.md](PRODUCTION.md).
 
 Stack roles:
 

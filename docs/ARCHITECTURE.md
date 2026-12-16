@@ -4,8 +4,9 @@ Target design for a self-hosted live streaming platform (Twitch/YouTube shape).
 Current stack: Next.js 16 (`client/`), Elysia on Bun (`server/`), Postgres 17,
 Redis 7, Docker Compose.
 
-This is the system-level design. Codec, FFmpeg, HLS, and player details for the
-first milestone are in [LIVE-PIPELINE.md](LIVE-PIPELINE.md).
+This is the system-level design. For concrete tooling, codec policy, topology,
+and build order see [PRODUCTION.md](PRODUCTION.md). Codec, FFmpeg, HLS, and
+player details for the first milestone are in [LIVE-PIPELINE.md](LIVE-PIPELINE.md).
 
 ## Goals
 

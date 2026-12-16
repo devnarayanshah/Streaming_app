@@ -15,9 +15,10 @@ ingest, an FFmpeg worker for transcoding, and an origin server for HLS.
 Next.js and Elysia stay out of the media path — they do not ingest, transcode,
 or serve video segments.
 
-Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design
-and [docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md) for the codec/FFmpeg/HLS
-plan.
+Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design,
+[docs/PRODUCTION.md](docs/PRODUCTION.md) for the end-to-end production build
+plan (codecs included), and [docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md) for
+the codec/FFmpeg/HLS details.
 
 Everything runs in Docker Compose. The `dev` profile gives you hot reload,
 healthchecks, and a small image that installs dependencies into a volume. The
@@ -185,6 +186,7 @@ Streaming_app/
 ├── .env.example                # copy to .env
 ├── docs/
 │   ├── ARCHITECTURE.md         # system design, scaling, edge cases
+│   ├── PRODUCTION.md           # codec policy, topology, contracts, build order
 │   └── LIVE-PIPELINE.md        # codec/FFmpeg/HLS/player plan
 ├── client/                     # Next.js web app + player
 │   ├── Dockerfile              # development / builder / production stages
@@ -389,8 +391,10 @@ allows 120 seconds for this.
 
 ## Streaming architecture
 
-Full design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Media/codec plan:
-[docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md). Short version:
+Full design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Production build
+plan, codec policy, and topology: [docs/PRODUCTION.md](docs/PRODUCTION.md).
+Media/codec details: [docs/LIVE-PIPELINE.md](docs/LIVE-PIPELINE.md). Short
+version:
 
 - **Next.js (`client/`)** — web app and player (`hls.js`, native HLS on Safari).
 - **Elysia (`server/`)** — control plane: stream creation, keys, lifecycle,

@@ -400,21 +400,27 @@ version:
 - **Elysia (`server/`)** — control plane: stream creation, keys, lifecycle,
   playback info. Never in the video path.
 - **MediaMTX** — ingest from OBS over RTMP/SRT, hooks on publish/unpublish.
-- **FFmpeg worker** — one supervised encoder per live session, writes an HLS
-  ladder (fMP4, 2s segments) to the origin disk.
-- **Origin + CDN** — nginx/Caddy serves the HLS files; a CDN sits in front in
-  production. Segments never go through the API.
-- **Postgres** — durable state (channels, streams, sessions, keys, webhooks).
-- **Redis** — live state, transcode job stream, presence, pub/sub.
+- **FFmpeg worker** — one supervised encoder per live session, reads the
+  stream over RTSP/SRT and writes an HLS ladder (fMP4, 2s segments) to local
+  disk.
+- **Origin + CDN** — nginx/Caddy co-located with the worker serves the HLS
+  files from that local disk; a CDN sits in front in production. Segments
+  never go through the API.
+- **Postgres** — durable state (channels, streams, sessions, keys, webhooks,
+  outbox).
+- **Redis** — live state, transcode job stream with leases, presence, pub/sub.
 
 Two rules drive the design:
 
-1. **Keep the data plane independent of the control plane.** If the API,
-   Postgres, or Redis is down, ingest and existing playback keep working.
-   Stream lifecycle is repaired by webhooks + heartbeats + a reconciler.
+1. **Keep existing media independent of the control plane.** If the API,
+   Postgres, or Redis is down, active playback and FFmpeg workers keep
+   running; new publishes/reconnects and new transcode jobs wait for the
+   control plane. Stream lifecycle is repaired by hooks + leases + a
+   reconciler.
 2. **Separate services by failure domain and scaling axis.** API is stateless,
-   workers are CPU/GPU-bound, MediaMTX is network-bound, origin is disk/egress-
-   bound. They scale and crash independently.
+   workers are CPU/GPU-bound, MediaMTX is network-bound, origin is
+   disk/egress-bound. Worker and origin scale together as a media node because
+   they share local disk.
 
 Codec choices, the ABR ladder, a reference FFmpeg command, HLS/player rules,
 local OBS/FFmpeg testing, and the edge-case checklist are in
@@ -454,40 +460,41 @@ cd server && bun run typecheck
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres and Redis containers with persistence
 - [x] GitHub Actions CI for lint, typecheck, build, and Docker image builds
-- [x] Architecture and live-pipeline design docs
+- [x] Architecture, production, and live-pipeline design docs
 
 **Phase 1 — live source to browser**
 
-- [ ] MediaMTX in Compose (RTMP, SRT, HLS, HTTP hooks, metrics)
-- [ ] `POST /api/streams` with a temporary stream key and ingest URLs
-- [ ] MediaMTX auth hook against the Elysia API
+- [ ] MediaMTX in Compose (RTMP, SRT, built-in HLS passthrough, HTTP hooks, metrics)
+- [ ] Seeded/persisted channel stream key + ingest URLs (keys survive API restart)
+- [ ] `POST /api/streams`, playback info, and MediaMTX auth hook against Elysia
 - [ ] Next.js watch page with hls.js (ABR, retries, muted autoplay)
-- [ ] Live/offline status from MediaMTX publish/unpublish hooks
+- [ ] Signed hook shipper + live/offline status from publish/unpublish hooks
 - [ ] Test with OBS and synthetic FFmpeg publishers
 
 **Phase 2 — transcode ladder and ABR**
 
-- [ ] `worker/` service with an FFmpeg supervisor and per-session jobs
-- [ ] 3–4 rendition HLS ladder, fMP4, 2s segments, atomic playlist writes
-- [ ] Origin server (nginx/Caddy) with CORS and cache headers
+- [ ] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
+- [ ] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
+- [ ] Origin server (nginx/Caddy) co-located with worker, CORS and cache headers
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
 
 **Phase 3 — lifecycle and persistence**
 
-- [ ] Postgres schema and migrations (channels, streams, sessions, keys, webhook events)
-- [ ] Stream state machine with idempotent hooks, heartbeats, and a reconciler
+- [ ] Postgres schema and migrations (channels, streams, sessions, keys, webhook events, outbox)
+- [ ] Stream state machine with idempotent hooks, leases, reconciler
 - [ ] Viewer status/counts via Redis (no DB writes per viewer)
 
 **Phase 4 — interactivity and low latency**
 
-- [ ] LL-HLS (or WebRTC if sub-second is a requirement)
+- [ ] LL-HLS packager path (or WebRTC if sub-second is a requirement)
 - [ ] Chat over WebSocket + Redis pub/sub
-- [ ] Signed playback tokens
+- [ ] Signed playback cookies/tokens
+- [ ] Continuous recording upload to MinIO/S3
 
 **Later**
 
 - [ ] Auth, profiles, stream key UI, moderation
-- [ ] Recordings/VOD to MinIO/S3, thumbnails, clips
+- [ ] VOD, thumbnails, clips
 - [ ] Catalog, search, watch history, recommendations
 - [ ] Subtitles, audio tracks, watch parties
 - [ ] GPU workers, CDN, autoscaling, observability, backups, load tests

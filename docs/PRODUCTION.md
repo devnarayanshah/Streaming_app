@@ -50,60 +50,109 @@ Rules that stay true regardless of codec:
   every rendition, 2s segments (4s if measurements favor it).
 - HDR/10-bit ingest is out of scope until we have tone-mapping, HDR-capable
   players, and a product decision. Tone-map to SDR H.264 or reject.
-- Codec strings must be correct in the master playlist (`CODECS="avc1.640028,mp4a.40.2"`,
-  etc.). Players use them for capability selection.
+- Codec strings must be correct in the master playlist and derived from the
+  actual stream (`CODECS="avc1.640028,mp4a.40.2"` for 1080p30 High level 4.0;
+  1080p60 is typically `avc1.64002a`, level 4.2). Players use them for
+  capability selection.
 
 We do not build codecs. We use FFmpeg's `libx264` / `h264_nvenc` / `libx265` /
 `libsvtav1` and the browser's decoders.
 
+**Licensing is a real production decision.** FFmpeg builds with `libx264` are
+GPL, and H.264/AAC have patent-licensing pools. A self-hosted internal install
+is one thing; shipping Docker images or a product is another. Before public
+distribution, review the FFmpeg build flags, encoder licenses (hardware encoders
+are often easier), and H.264/AAC patent obligations with legal input. Do not
+assume x264 is free for every distribution model.
+
 ## 2. End-to-end flows
+
+### Domain model first
+
+Keep these separate so the contracts do not drift:
+
+- **Channel** — the creator/account (auth comes later). Owns persistent stream
+  key(s).
+- **Stream** — the channel's broadcast metadata (title, watch page). One
+  channel normally has one active stream at a time.
+- **Stream session** — one ingest run, created when a publisher actually goes
+  live. Owns the HLS path (`/hls/<session>/...`).
+
+A stream key belongs to a channel and is stable until rotated. Do not mint a
+new key on every `POST /api/streams`; show it once when created/rotated, store
+only its hash, and support revoke/rotation that kills active sessions. Phase 1
+has no auth, so seed one bootstrap channel/key (preferably in Postgres, or from
+env in dev); in-memory keys that vanish on API restart are a dev-only shortcut.
 
 ### Publish
 
-1. Creator calls `POST /api/streams` (no auth yet; later behind a session).
-   API creates a stream row and a stream key (store only a hash), and returns
-   ingest URLs (`rtmp://.../live/<key>`, `srt://...?streamid=live/<key>`) plus
-   a playback URL.
-2. OBS connects to the ingest node. MediaMTX calls the API's HTTP auth hook
-   with `action=publish`, `path`, `protocol`, IP, and credentials/key.
-3. API validates the key, rejects duplicates for the same path, checks stream
-   limits, and records the ingest node. MediaMTX accepts the publish.
-4. MediaMTX runs its `runOnReady` hook (a tiny curl/event shipper) to POST a
-   signed event to the API. The API stores the event ID (dedupe), creates a
-   `stream_session` in `ingesting`, and enqueues a transcode job on Redis
-   Streams.
-5. A worker claims the job, starts a supervised FFmpeg process reading from
-   the ingest node, and writes the HLS ladder to the origin path assigned to
-   this session. It reports heartbeats and moves the session to `live` once
-   the master playlist and at least one variant are playable.
+1. Channel has a stream key and ingest URLs
+   (`rtmps://.../live/<key>`, `srt://...?streamid=live/<key>`). Phase 1 seeds a
+   bootstrap channel/key; later key creation/rotation is an authenticated API.
+2. OBS connects to an ingest node. MediaMTX calls the API's HTTP auth hook
+   with `action=publish`, `path`, `protocol`, IP, and credentials/key. The
+   hook also sees `action=read` when the worker pulls the stream; allow reads
+   only from the private worker network/internal credential.
+3. API validates the key, rejects duplicate publishers for the same path,
+   checks limits, and records the ingest node. MediaMTX accepts the publish.
+4. A small event shipper wired to MediaMTX's `runOnReady` hook generates a
+   unique event ID, signs the payload (HMAC + timestamp), and POSTs it to the
+   API. MediaMTX's raw hooks provide no event ID and no retry queue, so the
+   shipper is ours. The API stores the event (dedupe), creates a
+   `stream_session` in `ingesting`, and inserts an outbox row for the
+   transcode job in the same transaction. An outbox dispatcher pushes the job
+   to Redis Streams and retries if Redis is down.
+5. A worker claims the job with a lease/fencing token, runs `ffprobe` preflight
+   on the source, then starts a supervised FFmpeg process reading the ingest
+   node over RTSP/SRT (private network). It writes the HLS ladder to local NVMe
+   on its own node, using a per-attempt directory (`/hls/<session>/<attempt>/`),
+   and serves it through the origin co-located on that same node. It generates
+   the master playlist atomically, adds variants as they become playable, and
+   reports heartbeats + `-progress` stats. Session becomes `live` once the
+   master and at least one variant are playable.
 6. On disconnect, MediaMTX fires `runOnNotReady` / `runOnUnpublish`. The API
-   moves the session to `ending`, waits a short grace window for reconnects,
-   then stops the worker, marks `offline`, and finalizes any recording.
+   moves the session to `ending`, waits a short grace window for encoder
+   reconnects, then tells the worker to stop/drain and marks `offline` after
+   VOD finalization (if recording). If FFmpeg dies mid-stream, the supervisor
+   retries in a new attempt directory and atomically swaps the session master;
+   it never overwrites a live playlist in place.
 
 ### Playback
 
 1. Viewer opens `/watch/<stream>`. Next.js calls the API for playback info.
-2. API returns the HLS URL (plus a signed token/cookie later) and current
-   status. Playback then goes straight to the CDN/origin — no API in the data
-   path.
+2. Before any session exists the API returns `status: "offline"` — there is no
+   playback URL at stream creation. Once live, it returns the session-specific
+   HLS URL (plus signed cookie/token details later). Playback then goes
+   straight to the CDN/origin — no API in the data path.
 3. `hls.js` fetches `master.m3u8`, picks a rendition from bandwidth/resolution/
-   codec, fetches segments, and runs ABR. Safari/iOS uses native HLS.
+   codec, fetches segments, and runs ABR. Safari/iOS uses native HLS. On a
+   persistent stall (e.g. worker attempt switch), the player reloads playback
+   info/master with backoff instead of waiting forever; it also refreshes
+   tokens without a page reload when playback auth lands.
 4. Player sends optional QoS/analytics heartbeats (startup time, rebuffer,
    rendition switches) to the API/analytics endpoint. Viewer presence is
    tracked separately in Redis.
-5. Playback continues if the API/DB/Redis goes down; only token refresh or
-   chat needs the control plane.
+5. Existing playback and active FFmpeg workers continue if the API/DB/Redis
+   goes down. **Starting a new stream, starting a new worker, or reconnecting a
+   publisher needs the control plane** (auth hook/outbox/queue). That is the
+   honest data-plane guarantee; if publish must survive an API outage, add an
+   explicit local validation/cache mode later.
 
 ### End-of-stream and VOD
 
-1. Grace window expires; worker is stopped and drained.
+1. Grace window expires; worker is stopped and drained; lease is released.
 2. Live segment window is cleaned up after a retention delay (so in-flight
-   viewers and CDN cache fills finish).
-3. If recording is enabled, the session's segments/playlist are finalized to
-   object storage (S3/R2/MinIO) under `recordings/<channel>/<session>/...`, a
-   `recordings` row is created, and a thumbnail is generated.
-4. Lifecycle policy handles retention. Never serve a VOD row before the object
-   write is complete.
+   viewers and CDN cache fills finish). Session/attempt directories and orphan
+   FFmpeg processes are swept by the worker/reconciler.
+3. **Recording must happen during the stream, not from the live window.** The
+   hot window only keeps ~60s and is evicted. If recording is enabled, the
+   worker uploads each finalized segment/init and rolling playlist
+   continuously to object storage (S3/R2/MinIO) under
+   `recordings/<channel>/<session>/...`, or FFmpeg writes an archive output;
+   at end it finalizes the VOD manifest, marks the `recordings` row `ready`,
+   and generates a thumbnail. Upload retries use idempotent object keys.
+4. Lifecycle policy handles retention. Never serve a VOD row before the final
+   manifest/object write is complete.
 
 ### Chat (later, but design it now)
 
@@ -133,11 +182,12 @@ We do not build codecs. We use FFmpeg's `libx264` / `h264_nvenc` / `libx265` /
 | DB | Postgres 17 | Existing. Durable control-plane state only. |
 | DB access | Drizzle ORM + `drizzle-kit` migrations (or plain SQL) | Explicit schema, SQL control, runs as a deploy step not app startup. |
 | Cache/queue/live state | Redis 7 | Existing. Redis Streams for jobs with consumer groups + XAUTOCLAIM. |
-| Redis memory policy | `noeviction` for queue/presence; separate instance or logical DB with `volatile-lru` for cache | Never let Redis evict queued jobs. |
+| Redis memory policy | `noeviction` on the queue/state instance; explicit TTLs for cache keys (or a second cache Redis instance) | `maxmemory-policy` is per Redis instance, not per logical DB. Never let Redis evict queued jobs. |
 | Ingest | MediaMTX | Existing choice. RTMP/SRT/HLS/WebRTC, HTTP auth hook, hooks, Prometheus. Pin the image version. |
-| Transcode | FFmpeg workers in `worker/` (TypeScript/Bun to start) | `libx264` CPU first; `h264_nvenc` GPU when benchmarked. Supervisor per session, process groups, retries, `-progress pipe:1` metrics. |
-| Queue consumer | Redis Streams consumer group in worker | One consumer per worker; ack after job completion; pending-entry reclaim on crash; DLQ stream after max retries. |
-| Origin | Caddy (simpler config/TLS) or nginx (battle-tested) | Static HLS only. CORS, cache headers, no autoindex, internal network. |
+| Transcode | FFmpeg workers in `worker/` (TypeScript/Bun to start) | `libx264` CPU first; `h264_nvenc` GPU when benchmarked. Reads RTSP/SRT from MediaMTX, writes local NVMe on the same node as its origin. Supervisor per session, process groups, retries, `-progress pipe:1` metrics. |
+| Queue consumer | Redis Streams consumer group in worker + job lease/fencing token | One consumer per worker; message is a "start session" command, acked once the worker owns a valid lease. Long-running sessions renew a lease/heartbeat and are tracked in Postgres; lease expiry + reconciler re-enqueues. Pending-entry reclaim on crash; DLQ after max retries. Do not leave a multi-hour job pending until completion. |
+| Origin | Caddy (simpler config/TLS) or nginx (battle-tested), co-located with the FFmpeg worker | Static HLS only. CORS, cache headers, no autoindex, internal network. Must share local disk with the worker; no NFS on the hot path. |
+| Media node | FFmpeg worker + origin on the same host with local NVMe | One placement unit: the worker writes segments and the local origin serves them. Ingest nodes can be separate because worker input is a network stream. |
 | CDN | Cloudflare / Bunny / CloudFront / Fastly | Pick at launch; keep origin vendor-neutral. Signed cookies/URLs for private streams. |
 | Object storage | S3-compatible: Cloudflare R2 / S3 / MinIO (local) | VOD, recordings, thumbnails. Not in the live hot path. |
 | Hot storage | Local NVMe on origin | Live segments/playlists. Bounded retention window. |
@@ -158,57 +208,67 @@ We do not build codecs. We use FFmpeg's `libx264` / `h264_nvenc` / `libx265` /
 One VM with NVMe and (optionally) a GPU, running Compose:
 
 ```
-CDN ──(origin pull)──► Caddy/nginx :80/443 ── local NVMe /hls
+CDN ──(origin pull)──► Caddy/nginx :443 ── local NVMe /hls
                               ▲
-OBS ─► MediaMTX :1935/8890 ──► FFmpeg workers ── writes /hls
-                              │
+OBS ─► MediaMTX :1935/8890 ──┼─(RTSP/SRT, private)─► FFmpeg workers ── writes /hls
+                              │                        (same host as origin)
                               └─ hooks ─► Elysia API ─► Postgres, Redis
 Viewers ──► CDN ──► origin
 ```
 
-TLS at Caddy or cloud LB; ingest ports exposed only as needed; API on
-loopback or behind LB; Postgres/Redis on private container network; origin not
-public (CDN pulls from it through an authenticated/firewalled path).
+TLS at Caddy or cloud LB; ingest ports exposed only as needed (RTMPS/SRT);
+API on loopback or behind LB; Postgres/Redis on private container network;
+origin not public (CDN pulls from it through an authenticated/firewalled path).
+On one node, worker and origin trivially share local NVMe.
 
 This is enough for a real small deployment; scaling out is splitting these
-roles onto separate nodes, not rewriting them.
+roles onto separate nodes, not rewriting them. The one coupling that must
+stay intact is **worker and origin on the same local disk**.
 
 ### Multi-node (scale-out)
 
 ```
-                       ┌──────────── control plane ────────────┐
-                       │  API x N (stateless, behind LB)       │
-                       │  Postgres primary + replica + pooler  │
-                       │  Redis (cache / queue / presence)     │
-                       │  WebSocket x N ◄─ Redis pub/sub       │
-                       └───────────────┬───────────────────────┘
-                                       │ placement, hooks, jobs
-             ┌─────────────────────────┼─────────────────────────┐
-             ▼                         ▼                         ▼
-      Ingest nodes (MediaMTX)    Worker nodes (CPU/GPU)      Origin nodes (NVMe)
-      RTMP/SRT/WebRTC            FFmpeg per stream           nginx/Caddy, /hls
-      x N, health-checked        x N, queue-depth scaled     x N, per-session placement
-             │                         │                         │
-             └──── private network ────┴─────────────────────────┘
+                    ┌──────────── control plane ────────────┐
+                    │  API x N (stateless, behind LB)       │
+                    │  Postgres primary + replica + pooler  │
+                    │  Redis (queue / presence / cache)     │
+                    │  WebSocket x N ◄─ Redis pub/sub       │
+                    └───────────────┬───────────────────────┘
+                                    │ placement, hooks, jobs
+          ┌─────────────────────────┼──────────────────────────┐
+          ▼                         ▼                          ▼
+   Ingest nodes (MediaMTX)    Media nodes (x N)           Media nodes (x N)
+   RTMP/SRT/RTSP              FFmpeg workers (CPU/GPU)    FFmpeg workers
+   x N, health-checked        + origin (Caddy/nginx)      + origin (Caddy/nginx)
+                              + local NVMe /hls           + local NVMe /hls
+          │                         ▲                          ▲
+          └─── RTSP/SRT private ────┴──────────────────────────┘
                                                                │
                                                           CDN edge ─► viewers
 ```
 
 Key multi-node rules:
 
-- **Ingest placement:** creators are routed to an ingest node (DNS/anycast or
-  a placement table that returns the ingest host at stream creation). Publish
-  auth validates the key and rejects collisions. On ingest node failure, the
-  encoder reconnects and gets another node; the API moves the session.
-- **Transcode workers:** consume jobs from Redis Streams, read from the
-  assigned ingest node over the private network, and write to a specific
-  origin node. Scale by queue depth; admission control when workers saturate.
-- **Origin affinity:** live segments live on one origin's local NVMe. The
-  playback URL points at that origin (through the CDN). Store
-  `session → origin` in Postgres/Redis. If an origin dies, the session is
-  restarted on another origin with a new session path and playback info is
-  updated; players reload. Do not try to share local disk between workers and
-  origins over NFS for the hot path.
+- **Ingest placement:** creators are routed to an ingest node through a
+  regional L4 load balancer/anycast VIP or DNS failover; a placement table
+  returns the ingest host at stream creation. Publish auth validates the key
+  and rejects collisions. OBS reconnects to its configured hostname, so it
+  cannot instantly follow DNS changes on its own; either the VIP/LB routes it
+  to a live node or the creator gets a new ingest host. On node failure the
+  session ends or restarts via the reconciler on whichever node the publisher
+  reaches.
+- **Media nodes (worker + origin):** consume jobs from Redis Streams, read
+  from the assigned ingest node over the private network (RTSP/SRT), and write
+  to local NVMe served by the origin on the **same node**. Scale by queue
+  depth; admission control when workers saturate. Never schedule a worker job
+  to write to another node's origin over NFS.
+- **Origin affinity:** live segments live on one media node's local NVMe. The
+  playback URL points at that node's origin (through the CDN). Store
+  `session → media node` in Postgres/Redis. If the node dies, the session is
+  restarted on another media node with a new session/attempt path and playback
+  info is updated; players reload and old paths are retained briefly. Do not
+  try to share local disk between workers and origins over NFS for the hot
+  path.
 - **Control plane placement state** is in Postgres/Redis; workers and origins
   are disposable.
 - **Drains:** workers stop claiming new jobs and finish current sessions;
@@ -246,11 +306,13 @@ create table stream_sessions (
   id            uuid primary key default gen_random_uuid(),
   stream_id     uuid not null references streams(id) on delete cascade,
   channel_id    uuid not null references channels(id) on delete cascade,
-  status        text not null,          -- ingesting | transcoding | live | degraded | ending | offline | errored
+  status        text not null check (status in
+                  ('ingesting','transcoding','live','degraded','ending','offline','errored')),
   ingest_node   text,
-  origin_node   text,
+  media_node    text,                   -- worker + origin host
+  attempt       integer not null default 1,
   source        jsonb,                  -- codec, width, height, fps, bitrate
-  renditions    jsonb,                  -- available variants
+  renditions    jsonb,                  -- available variants + paths
   error         text,
   viewer_peak   integer,
   started_at    timestamptz not null default now(),
@@ -260,7 +322,8 @@ create table stream_sessions (
 create index stream_sessions_channel_started_idx
   on stream_sessions (channel_id, started_at desc);
 create unique index stream_sessions_one_active_idx
-  on stream_sessions (channel_id) where ended_at is null;
+  on stream_sessions (channel_id)
+  where status in ('ingesting','transcoding','live','degraded','ending');
 
 create table webhook_events (
   event_id     text primary key,
@@ -270,28 +333,54 @@ create table webhook_events (
   processed_at timestamptz
 );
 
+create index webhook_events_received_idx on webhook_events (received_at);
+-- retention job purges processed events older than N days
+
+create table outbox (
+  id            bigserial primary key,
+  topic         text not null,          -- e.g. transcode.start, session.end
+  payload       jsonb not null,
+  created_at    timestamptz not null default now(),
+  published_at  timestamptz,
+  attempts      integer not null default 0,
+  last_error    text
+);
+
+create index outbox_unpublished_idx on outbox (created_at) where published_at is null;
+
 create table recordings (
   id           uuid primary key default gen_random_uuid(),
-  session_id   uuid not null references stream_sessions(id),
+  session_id   uuid not null unique references stream_sessions(id),
   object_key   text not null,
-  duration_s   integer,
-  status       text not null,           -- recording | ready | failed
+  duration_s   integer check (duration_s >= 0),
+  status       text not null check (status in ('recording','ready','failed')),
   created_at   timestamptz not null default now()
 );
 ```
 
 Rules: UTC timestamps; no segments/manifests/blobs in Postgres; keys hashed at
-rest; migrations are explicit and forward-only (expand/contract).
+rest; migrations are explicit and forward-only (expand/contract). `ended_at`
+is set whenever status becomes `offline`/`errored`; active states are enforced
+by the partial unique index. Worker leases live in Redis/Postgres with a
+fencing token renewed by heartbeat — long-running jobs are never protected
+by a queue message staying pending for hours.
 
 ### API contracts (initial)
 
 ```
 POST /api/streams
   body: { "title": "..." }
-  201:  { "streamId": "...", "streamKey": "...",   // key shown once
-          "ingest": { "rtmp": "rtmp://host:1935/live/<key>",
-                      "srt":  "srt://host:8890?streamid=live/<key>" },
-          "playback": { "hls": "/hls/<session>/master.m3u8" } }
+  201:  { "streamId": "...", "channelId": "...",
+          "watchPath": "/watch/<streamId>" }
+  // no key and no playback URL here: key belongs to the channel,
+  // session/playback URL exists only once a publisher is live
+
+POST /api/channels/:id/stream-key      // later behind auth; Phase 1 seeded
+  201:  { "keyId": "...", "streamKey": "...",       // shown once
+          "ingest": { "rtmps": "rtmps://host:1936/live/<key>",
+                      "rtmp":  "rtmp://host:1935/live/<key>",
+                      "srt":   "srt://host:8890?streamid=live/<key>" } }
+  // rotate/revoke endpoints kill active sessions for that key
 
 GET /api/streams/:id
   200:  { "id": "...", "status": "offline|live|degraded",
@@ -300,20 +389,30 @@ GET /api/streams/:id
           "viewers": 42 }
 
 GET /api/streams/:id/playback
-  200:  { "url": "https://cdn.../hls/<session>/master.m3u8",
-          "expiresAt": "..." }        // token/cookie added with playback auth
+  200:  { "status": "offline" }
+  or
+  200:  { "status": "live",
+          "url": "https://cdn.../hls/<session>/master.m3u8",
+          "expiresAt": "..." }        // signed cookie/token added with playback auth
 
-POST /internal/mediamtx/auth            // called by MediaMTX
+POST /internal/mediamtx/auth            // called by MediaMTX on publish/read/playback/api/metrics/pprof
   body: { user, password, token, ip, action, path, protocol, id, query }
-  200 allow / 401 deny
+  200 allow / 401 deny             // validate key, collision, limits, read source IP
 
-POST /internal/hooks/ingest             // signed, idempotent (event_id)
+POST /internal/hooks/ingest             // signed, timestamped, idempotent (eventId)
   body: { eventId, type: "ready"|"not_ready"|"unpublish", path, at, ... }
+  202:  { "ok": true }             // eventId generated by our event shipper
+
+POST /internal/hooks/worker             // signed, session/lease scoped
+  body: { eventId, type: "heartbeat"|"status"|"attempt_failed", sessionId, ... }
   202:  { "ok": true }
 ```
 
-Auth hook and hook endpoints live on the private network and require a shared
-secret/HMAC; never expose them publicly.
+MediaMTX's built-in hooks do not carry an event ID, so the event shipper adds
+`eventId`, timestamp, and HMAC signature. Auth hook and hook endpoints live on
+the private network and require a shared secret/HMAC + replay window; never
+expose them publicly. Validate ownership of `path` against the authenticated
+session before changing state.
 
 ## 6. Scaling and capacity
 
@@ -323,18 +422,23 @@ Numbers to plan with (replace with measured values on real hardware):
 |---|---|---|
 | One 1080p60 4-rendition ladder | ~11 Mbps produced total, ~2–3 Mbps average per viewer | Viewer egress is the CDN's job |
 | 1 Gbps of origin/CDN egress | ~300–500 viewers at 2–3 Mbps | A handful of viewers fills a small VPS link; CDN mandatory |
-| CPU transcode | ~4–6 cores per 1080p ladder (`libx264 veryfast`, benchmark it) | 16 cores ≈ 3–4 streams with headroom |
-| GPU transcode | 10–20+ streams per modern datacenter GPU (check NVENC session limits) | Use when CPU cost or density justifies it |
-| Live hot storage | ~80 MB per stream for a 60s window of all renditions | 100 streams ≈ 8 GB NVMe; watch disk I/O and watermarks |
-| VOD storage | ~5 GB/hour per stream for all renditions | Object storage, lifecycle policies |
-| HTTP requests | HLS: ~1 playlist + 1 segment request per viewer every 2s; LL-HLS multiplies this | Origin serves only cache misses; CDN absorbs the rest |
+| CPU transcode | ~4–6 cores per 1080p60 4-rendition ladder (`libx264 veryfast`; benchmark on the target CPU) | 16 cores ≈ 3–4 streams with headroom |
+| GPU transcode | Each 4-rendition stream uses 4 NVENC sessions; consumer cards enforce low session limits, datacenter cards vary. Plan a few streams per card and benchmark (roughly 2–8 streams for a 1080p60 ladder, not 20+) | Use when CPU cost or density justifies it; verify session limits/driver licensing |
+| Live hot storage | ~80 MB per stream for a 60s window of all renditions | 100 streams ≈ 8 GB NVMe; watch disk I/O and watermarks; worker and origin share this disk |
+| VOD storage | ~5 GB/hour per stream for all renditions | Object storage, lifecycle policies; upload continuously during the stream |
+| HTTP requests | HLS: ~1 playlist + 1 segment request per viewer every 2s; LL-HLS multiplies this (parts every 0.5–1s) | Origin serves only cache misses; CDN absorbs the rest |
 | Control-plane DB | Catalog/status only, well under 100 QPS at this stage | Do not write per viewer or per segment |
-| Latency budget | HLS ≈ 8–12s glass-to-glass with 3-segment buffer; LL-HLS ≈ 2–4s; WebRTC <1s | Decide the product target before picking segmentation |
+| Latency budget | HLS ≈ 8–12s glass-to-glass with 2–3 segment buffer; LL-HLS ≈ 2–4s; WebRTC <1s | Decide the product target before picking segmentation |
 
-Scaling triggers: worker CPU/GPU > 70% or queue age > 5s → add workers; origin
-egress/disk > 70% → add origin or CDN capacity; API p95 > 200ms or DB
-connections near max → scale API/PgBouncer; Redis memory > 70% → separate or
-scale Redis.
+Start-up target: first frame within ~4s on a good connection for 2s HLS
+segments. Glass-to-glass latency and time-to-first-frame are different
+numbers; do not promise both under 2s with ordinary HLS.
+
+Scaling triggers: worker CPU/GPU > 70% or queue age > 5s → add media nodes
+(worker+origin); origin egress/disk > 70% → add media nodes or CDN capacity;
+API p95 > 200ms or DB connections near max → scale API/PgBouncer; Redis memory
+> 70% → separate or scale Redis. Media nodes scale as a unit because worker
+and origin share local disk.
 
 Admission control: cap concurrent streams per worker node and per account
 (later); when saturated, drop lower renditions before killing streams; reject
@@ -342,44 +446,76 @@ new publishes with a clear error rather than degrading everyone.
 
 ## 7. Reliability and operations
 
-- **Reconciler loop** (every 5–15s): compare MediaMTX live paths, active
-  sessions in Postgres, worker heartbeats, and origin playlists. Fix missing
-  sessions, end stale ones after timeout, re-enqueue failed jobs.
+- **Reconciler loop** (every 5–15s): compare MediaMTX live paths (via its API
+  on the private network with auth), active sessions in Postgres, worker
+  leases/heartbeats, and origin playlists. Fix missing sessions, end stale ones
+  after timeout, re-enqueue failed jobs from outbox/DB, clean orphan attempt
+  directories. Reconciler must be safe to run concurrently on multiple API
+  instances (compare-and-set / advisory locks).
 - **Idempotency:** every webhook, job, and state transition has an ID and is
   safe to retry; use compare-and-set transitions, not read-modify-write.
-- **Outbox:** side effects from DB changes go through an outbox or are
-  retryable; never assume "commit then publish" succeeded.
-- **Backpressure:** bounded queues; worker rejects/acks-with-delay; never
-  grow unbounded memory for jobs.
-- **Graceful shutdown:** API drains HTTP; worker stops claiming and finishes or
-  cleanly kills/restarts FFmpeg; origin drains; ingest keeps streams until
-  encoders reconnect elsewhere.
+- **Outbox:** side effects from DB changes go through the `outbox` table and a
+  dispatcher with retries; never assume "commit then publish" succeeded.
+  Claim rows atomically (e.g. `FOR UPDATE SKIP LOCKED`) and keep jobs
+  idempotent by session/attempt. Outbox lag is a metric and an alert.
+- **Leases/fencing:** a worker owns a session only while its lease key is valid
+  and renewed by heartbeat. Before spawning/restarting FFmpeg it verifies the
+  fencing token so a stale worker cannot write to a new attempt. Reconciler
+  reclaims expired leases.
+- **FFmpeg attempt recovery:** supervisor restarts into a new attempt directory
+  with backoff and max retries; worker updates the master atomically and
+  records the attempt. Repeated failures mark the session `degraded`/`errored`
+  and alert. Input timeouts ensure FFmpeg exits when the publisher vanishes
+  instead of hanging.
+- **Backpressure:** bounded queues; worker refuses new sessions when saturated
+  (retry with delay / DLQ after max retries); never grow unbounded memory for
+  jobs.
+- **Graceful shutdown:** API drains HTTP; worker stops claiming, finishes or
+  cleanly stops FFmpeg (kill process group), flushes VOD uploads, releases the
+  lease; origin drains; ingest keeps streams until encoders reconnect
+  elsewhere.
+- **Cleanup:** sweeper removes old attempts/segments beyond the retention
+  margin, expired sessions after a delay, and orphan FFmpeg processes on
+  worker restart. Cleanup must be idempotent.
 - **Runbooks to write:** stream stuck in `ingesting`; worker crash-loop; FFmpeg
-  restart loop; disk > 80%; origin down; CDN purge; Postgres/Redis down; key
-  rotation; certificate expiry.
+  restart loop; disk > 80%; origin down; stale master/playlist; CDN purge;
+  Postgres/Redis down; key leaked/rotated; certificate expiry; VOD upload
+  backlog.
 - **Backups:** Postgres PITR (pgBackRest/WAL-G) + regular restore drills;
   object storage versioning/replication; configs in git; test restore, not
   just backup.
 
 ## 8. Security and abuse
 
-- Stream keys: high entropy, hashed at rest, shown once, rotatable/revocable;
-  rotation terminates active sessions. Redact keys from logs and nginx/MediaMTX
-  access logs; prefer headers/query tokens over path-embedded secrets or strip
-  logs at the edge.
+- Stream keys: high entropy (URL-safe), hashed at rest, shown once,
+  rotatable/revocable; rotation terminates active sessions. Ingest URLs use
+  the key in the path (`/live/<key>`) because OBS/RTMP expects it; that means
+  it can appear in MediaMTX/nginx access logs and `ffmpeg` argv. Redact paths
+  and never log full FFmpeg command lines; use private internal read paths,
+  restrict log access, and avoid putting keys in API URLs/browser history.
 - Ingest auth via the HTTP hook; per-account stream limits, max
-  bitrate/resolution/duration later; rate-limit auth failures.
-- Playback auth later: short-lived signed URLs/cookies validated by the CDN,
-  with refresh/grace; keep the token out of cache keys (CDN signed cookies or
-  path-compatible token schemes).
+  bitrate/resolution/duration later; rate-limit auth failures. Use RTMPS or
+  SRT (optionally passphrase-encrypted) when ingest is exposed publicly.
+- Worker reads from MediaMTX are authenticated (`action=read`) and limited to
+  the private network; do not allow arbitrary public RTSP/HLS reads.
+- Playback auth later: short-lived signed cookies (or signed URLs with CDN
+  cache-key exclusion) validated at the CDN, with refresh/grace. Keep tokens
+  out of CDN cache keys and logs; configure `Access-Control-Allow-Credentials`
+  and non-wildcard origins if cookies are cross-origin.
 - Network separation: ingest hostnames/ports separated from API and origin;
-  MediaMTX control API and metrics on private ports; Postgres/Redis on private
-  Docker networks; origin reachable only by CDN/edge.
-- HMAC-verify hooks and reject replay; validate all inputs; never trust
-  webhook payload paths without checking ownership.
+  MediaMTX control API/metrics on private ports with auth/firewall; Postgres/
+  Redis on private Docker networks; origin reachable only by CDN/edge. Serve
+  only `/hls`, methods GET/HEAD/OPTIONS, no autoindex/dotfiles.
+- HMAC-verify hooks with timestamp/replay window; validate all inputs; never
+  trust webhook payload paths without checking ownership. Event shipper signs
+  after MediaMTX invokes it; keep shipper credentials scoped.
 - Container hardening (already partly in place): non-root, read-only root
   where possible, `no-new-privileges`, tmpfs, resource limits; pin image tags;
-  scan images; keep lockfiles; no secrets in images/git.
+  scan images; keep lockfiles; no secrets in images/git. Worker process
+  isolation/cgroup limits matter because FFmpeg parses untrusted media.
+- **Codec/FFmpeg licensing:** review GPL implications of x264 in distributed
+  images and H.264/AAC patent licensing before public launch (hardware
+  encoders or commercial licensing where needed).
 - WAF/DDoS in front of the web/API; CDN protection for media; CSP/CORS/CORS
   credentials configured explicitly.
 - Moderation later: report/takedown flow, blocklist, stream kill switch, chat
@@ -388,68 +524,95 @@ new publishes with a clear error rather than degrading everyone.
 ## 9. Observability
 
 - **Metrics:** ingest bitrate/fps/dropped frames/reconnects, MediaMTX path
-  state, FFmpeg speed/fps/drop counters/restarts, session state counts, queue
-  depth/age/pending, segment write latency, disk usage/evictions, origin
-  request/error rates, CDN hit ratio (if available), API p50/p95/p99, 5xx rate,
-  viewer count/startup time/rebuffer (from player telemetry), Postgres/Redis
-  health.
+  state, FFmpeg speed/fps/drop counters/attempt restarts, session state counts,
+  queue depth/age/pending, outbox lag, lease renew failures/conflicts,
+  segment write/cleanup latency, disk usage/evictions, origin request/error
+  rates, CDN hit ratio (if available), API p50/p95/p99, 5xx rate, viewer
+  count/startup time/rebuffer (from player telemetry), VOD upload backlog,
+  Postgres/Redis health.
 - **Logs:** JSON, structured, correlation IDs (`request_id`, `stream_id`,
-  `session_id`, `event_id`); no keys/tokens/PII; log sampling for high-volume
-  paths; retention policy.
+  `session_id`, `attempt`, `event_id`); no keys/tokens/PII and no FFmpeg argv;
+  log sampling for high-volume paths; retention policy. Redact MediaMTX/nginx
+  access paths or restrict access logs.
 - **Traces:** OpenTelemetry spans across API → queue → worker → origin; include
   session/stream IDs in attributes, not labels.
 - **Alerts:** live session with no new segment for 10s; worker crash loop;
-  queue age > threshold; disk > 80%; ingest node down; origin 5xx spike; DB/Redis
-  down; certificate expiry; CDN error rate.
-- **Synthetic canary:** run a tiny ffmpeg publisher and viewer probe in one
-  region to catch pipeline failures before users do.
+  FFmpeg restart loop; outbox lag; lease conflicts; queue age > threshold;
+  disk > 80%; ingest node down; origin 5xx spike; DB/Redis down; VOD upload
+  failure; certificate expiry; CDN error rate.
+- **Synthetic canary:** run a tiny ffmpeg publisher and viewer probe through
+  the full pipeline (auth → ingest → worker → origin → HLS fetch) in one
+  region to catch failures before users do.
 
 ## 10. Testing and release gates
 
-- Unit: state machine transitions, hook verification/dedupe, playlist
-  generation, token signing, key hashing/rotation.
+- Unit: state machine transitions, hook verification/dedupe/replay, playlist
+  generation, token signing, key hashing/rotation, ladder selection/capping
+  from ffprobe output.
 - Integration: Compose/testcontainers with MediaMTX + worker + origin; publish
-  synthetic ffmpeg stream; assert master/variant playlists, ffprobe segments,
-  rendition switch, CORS headers.
-- Failure tests: kill -9 FFmpeg, drop publisher, fill tmpfs disk, stop Redis,
-  stop API mid-stream, restart worker; assert recovery and reconciliation.
-- Soak: 2–6h synthetic stream; check A/V sync, RSS, disk, segment duration.
+  synthetic ffmpeg stream; assert master/variant playlists (`FRAME-RATE`,
+  accurate `CODECS`), ffprobe segments, rendition switch, no-audio/portrait
+  inputs, auth allow/deny including `action=read`, CORS/cache headers.
+- **FFmpeg command test in CI:** build the exact reference args from a
+  synthetic probe result, run on a short lavfi source, and assert exit 0 +
+  parses with ffprobe. This catches the "same audio stream reused across
+  variants" style errors before runtime.
+- Failure tests: kill -9 FFmpeg mid-stream (new attempt + player recovery),
+  drop publisher, fill tmpfs disk, stop Redis, stop API/Postgres mid-stream,
+  restart worker, expire a worker lease, kill MediaMTX; assert recovery and
+  reconciliation.
+- VOD tests: continuous segment upload during a stream, worker crash mid-upload,
+  final manifest correctness; never test VOD by reading the evicted hot window.
+- Soak: 2–6h synthetic stream; check A/V sync, RSS, disk, segment duration,
+  playlist window, sweeper behavior.
 - Load: N concurrent synthetic publishers, M viewers against origin/CDN; k6 for
-  API; measure cores/GPU per stream.
-- Player: Playwright in headless Chrome with hls.js, plus manual Safari/iOS
-  check for native HLS.
-- Security: image scan, dependency audit, secret scan, permission checks.
+  API; measure cores/GPU per stream with actual ladder.
+- Player: Playwright in headless Chrome with hls.js (throttled network ABR,
+  reconnect, background tab), plus manual Safari/iOS check for native HLS.
+- Security: image scan, dependency audit, secret scan, permission checks,
+  log-redaction checks, origin CORS/method/dotfile checks.
 
 ## 11. Build order (with files)
 
 **Phase 1 — live source to browser (do this next)**
-- `media/mediamtx.yml` + `media` service in Compose (RTMP, SRT, HLS in dev,
-  auth HTTP hook, hooks calling the API, metrics). Pin image version.
-- `server/`: `POST /api/streams`, `GET /api/streams/:id`, MediaMTX auth hook,
-  ingest hook endpoint, CORS, basic in-memory or Postgres storage.
+- `media/mediamtx.yml` + `media` service in Compose (RTMP/SRT ingest, built-in
+  HLS passthrough behind an origin/proxy with a public path that does not
+  expose the stream key, auth HTTP hook, event shipper calling API hooks,
+  metrics). Pin image version.
+- `server/`: bootstrap channel/key persisted in Postgres (or env in local dev,
+  not in-memory for anything shared), `POST /api/streams`,
+  `GET /api/streams/:id`, playback info, MediaMTX auth + ingest hooks, CORS.
 - `client/`: `/watch/[id]` Next.js page + `HlsPlayer` client component with
   `hls.js`, native fallback, muted autoplay, retry/error UI, stats overlay.
-- Test with OBS and synthetic `ffmpeg -f lavfi` publish.
+- Test with OBS and synthetic `ffmpeg -f lavfi` publish. MediaMTX built-in HLS
+  is Phase 1 only; Phase 2 replaces playback with worker manifests.
 
 **Phase 2 — transcode ladder and ABR**
-- `worker/` package + Dockerfile: queue consumer, FFmpeg supervisor,
-  `-progress` parser, graceful shutdown, resource limits, GPU profile.
-- HLS ladder, atomic writes, master playlist, session paths.
-- `origin/`: Caddy/nginx config, CORS, cache headers, internal-only; playback
-  URL wired through the API.
-- Client quality selector; soak and failure tests.
+- `worker/` package + Dockerfile: queue consumer + lease/fencing, ffprobe
+  preflight, FFmpeg supervisor with attempt directories, `-progress` parser,
+  graceful shutdown, resource limits, GPU profile.
+- HLS ladder, atomic writes, worker-generated master playlist, session/attempt
+  paths, segment sweeper.
+- `origin/`: Caddy/nginx config, co-located with worker on local NVMe, CORS,
+  cache headers, internal-only; playback URL wired through the API.
+- Client quality selector; FFmpeg-command CI test; soak and failure tests.
 
 **Phase 3 — lifecycle and persistence**
-- Drizzle/Postgres schema + migrations, state machine, outbox/reconciler,
-  idempotent hooks, Redis Streams jobs, presence viewer counts.
+- Full Drizzle/Postgres schema + migrations, state machine, outbox/dispatcher,
+  reconciler, idempotent signed hooks, Redis Streams jobs + leases, presence
+  viewer counts.
 
 **Phase 4 — interactivity and low latency**
-- LL-HLS (MediaMTX/OvenMediaEngine) or WebRTC for sub-second; chat WebSocket +
-  Redis Pub/Sub; signed playback tokens; recordings/VOD to S3/R2/MinIO.
+- LL-HLS via a packager/remux that supports it (MediaMTX/OvenMediaEngine or
+  dedicated packager; not FFmpeg's HLS muxer) or WebRTC for sub-second; chat
+  WebSocket + Redis Pub/Sub; signed playback cookies/tokens; continuous
+  recordings/VOD upload to S3/R2/MinIO.
 
 **Phase 5 — scale and production hardening**
-- Multi-node roles, CDN, GPU workers, PgBouncer/replica, Redis HA, monitoring
-  dashboards/alerts, backups/restore drills, load tests, security scanning.
+- Split ingest nodes and media nodes (worker+origin pairs), CDN, GPU workers,
+  PgBouncer/replica, Redis HA, monitoring dashboards/alerts, backups/restore
+  drills, load tests, security scanning, and codec/FFmpeg license review
+  before public distribution.
 
 ## 12. Things not to do
 
@@ -461,8 +624,15 @@ new publishes with a clear error rather than degrading everyone.
 - No HEVC-only or AV1-only delivery; always ship H.264/AAC fallback.
 - No per-viewer or per-segment DB writes.
 - No Redis as the source of truth for stream lifecycle; no unbounded Redis
-  memory policy on queue data.
-- No NFS/shared filesystem for the live hot path; use origin affinity.
+  memory policy on queue data. Do not assume logical DBs can have different
+  eviction policies.
+- No NFS/shared filesystem for the live hot path; co-locate worker and origin
+  as a media node.
+- No separate worker node writing to another node's origin disk.
+- No using FFmpeg's HLS muxer as the LL-HLS packager or its master playlist as
+  the production master.
+- No ack-after-hours queue jobs without leases; no finalizing VOD from the
+  evicted live window.
 - No Kubernetes/microservices before single-node Compose + CDN is exhausted.
 - No auth/moderation/recommendations before live playback works; keep the hooks
   in the design but do not build them first.

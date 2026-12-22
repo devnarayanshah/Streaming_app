@@ -1,66 +1,45 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { generateStreamKey, hashStreamKey } from "../channels/keys";
-import { loadConfig } from "../config";
+import { buildIngestUrls } from "../channels/ingest";
+import {
+  BOOTSTRAP_CHANNEL_SLUG,
+  getBootstrapChannel,
+  hasActiveStreamKey,
+  rotateStreamKey,
+} from "../channels/service";
+import { loadConfig } from "../config/env";
 import { createDb } from "../db/client";
-import { channels, streamKeys } from "../db/schema";
+import { channels } from "../db/schema";
 
 const config = loadConfig();
 const { db, client } = createDb(config.databaseUrl, { max: 1 });
 const rotate = process.argv.includes("--rotate");
-const BOOTSTRAP_SLUG = "default";
 
 try {
-  const result = await db.transaction(async (tx) => {
-    await tx
-      .insert(channels)
-      .values({ slug: BOOTSTRAP_SLUG, title: "Default Channel" })
-      .onConflictDoNothing({ target: channels.slug });
+  await db
+    .insert(channels)
+    .values({ slug: BOOTSTRAP_CHANNEL_SLUG, title: "Default Channel" })
+    .onConflictDoNothing({ target: channels.slug });
 
-    const [channel] = await tx
-      .select()
-      .from(channels)
-      .where(eq(channels.slug, BOOTSTRAP_SLUG))
-      .limit(1);
+  const channel = await getBootstrapChannel(db);
+  if (!channel) {
+    throw new Error("failed to create or find bootstrap channel");
+  }
 
-    if (!channel) {
-      throw new Error("failed to create or find bootstrap channel");
-    }
-
-    const existing = await tx
-      .select({ id: streamKeys.id })
-      .from(streamKeys)
-      .where(and(eq(streamKeys.channelId, channel.id), isNull(streamKeys.revokedAt)))
-      .limit(1);
-
-    if (existing.length > 0 && !rotate) {
-      return { channel, streamKey: null as string | null, rotated: false };
-    }
-
-    if (rotate) {
-      await tx
-        .update(streamKeys)
-        .set({ revokedAt: new Date() })
-        .where(and(eq(streamKeys.channelId, channel.id), isNull(streamKeys.revokedAt)));
-    }
-
-    const streamKey = generateStreamKey();
-    await tx.insert(streamKeys).values({
-      channelId: channel.id,
-      keyHash: hashStreamKey(streamKey),
-    });
-
-    return { channel, streamKey, rotated: rotate };
-  });
-
-  if (!result.streamKey) {
-    console.log(`bootstrap channel exists (${result.channel.id}); an active stream key already exists.`);
+  if (!rotate && (await hasActiveStreamKey(db, channel.id))) {
+    console.log(
+      `bootstrap channel exists (${channel.id}); an active stream key already exists.`,
+    );
     console.log("Run `bun run db:seed --rotate` to revoke it and generate a new one.");
   } else {
-    const key = result.streamKey;
-    console.log(`${result.rotated ? "rotated" : "created"} bootstrap channel ${result.channel.id}`);
-    console.log(`stream key (shown once): ${key}`);
-    console.log(`RTMP: ${config.publicIngest.rtmp}/live/${key}`);
-    console.log(`SRT:  ${config.publicIngest.srt}?streamid=live/${key}`);
+    const issued = await rotateStreamKey(db, channel.id);
+    if (!issued) {
+      throw new Error("failed to issue bootstrap stream key");
+    }
+
+    const ingest = buildIngestUrls(config.publicIngest, issued.streamKey);
+    console.log(`${rotate ? "rotated" : "created"} bootstrap channel ${channel.id}`);
+    console.log(`stream key (shown once): ${issued.streamKey}`);
+    console.log(`RTMP: ${ingest.rtmp}`);
+    console.log(`SRT:  ${ingest.srt}`);
   }
 } finally {
   await client.end();

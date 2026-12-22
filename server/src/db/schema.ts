@@ -34,7 +34,12 @@ export const streamKeys = pgTable(
     ...timestamps,
     revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
   },
-  (table) => [index("stream_keys_channel_idx").on(table.channelId)],
+  (table) => [
+    index("stream_keys_channel_idx").on(table.channelId),
+    uniqueIndex("stream_keys_one_active_idx")
+      .on(table.channelId)
+      .where(sql`revoked_at is null`),
+  ],
 );
 
 export const streams = pgTable(
@@ -47,7 +52,7 @@ export const streams = pgTable(
     title: text("title").notNull().default(""),
     ...timestamps,
   },
-  (table) => [index("streams_channel_idx").on(table.channelId)],
+  (table) => [uniqueIndex("streams_channel_unique_idx").on(table.channelId)],
 );
 
 export type StreamSessionStatus =

@@ -1,5 +1,5 @@
 import { migrate } from "drizzle-orm/postgres-js/migrator";
-import { loadConfig } from "../config";
+import { loadConfig } from "../config/env";
 import { createDb } from "../db/client";
 
 const config = loadConfig();

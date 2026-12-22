@@ -411,13 +411,13 @@ by a queue message staying pending for hours.
 
 ```
 POST /api/streams
-  body: { "title": "..." }
-  201:  { "streamId": "...", "channelId": "...",
-          "watchPath": "/watch/<streamId>" }
-  // no key and no playback URL here: key belongs to the channel,
-  // session/playback URL exists only once a publisher is live
+  body: { "title": "..." }             // optional, trimmed, max 140 chars
+  201:  { "streamId": "...", "channelId": "...", "title": "...",
+          "watchPath": "/watch/<streamId>", "createdAt": "<ISO-8601>" }
+  // Upserts the channel's single stream; no key and no playback URL here:
+  // key belongs to the channel, playback URL exists only once live.
 
-POST /api/channels/:id/stream-key      // later behind auth; Phase 1 seeded
+POST /api/channels/:id/stream-key      // not exposed yet; Phase 1 seeded
   201:  { "keyId": "...", "streamKey": "...",       // shown once
           "ingest": { "rtmps": "rtmps://host:1936/live/<key>",
                       "rtmp":  "rtmp://host:1935/live/<key>",
@@ -425,17 +425,20 @@ POST /api/channels/:id/stream-key      // later behind auth; Phase 1 seeded
   // rotate/revoke endpoints kill active sessions for that key
 
 GET /api/streams/:id
-  200:  { "id": "...", "status": "offline|live|degraded",
-          "session": { "id": "...", "status": "live",
-                       "renditions": [{ "name": "720p", "bitrate": 3100000 }] },
-          "viewers": 42 }
+  200:  { "id": "...", "channelId": "...", "title": "...",
+          "status": "offline|live|degraded",
+          "session": null | {
+            "id": "...", "status": "ingesting|transcoding|live|degraded|ending",
+            "attempt": 1, "startedAt": "<ISO-8601>",
+            "renditions": [{ "name": "720p", "bitrate": 3100000 }] } }
+  // viewers is planned, not part of the current response
 
 GET /api/streams/:id/playback
   200:  { "status": "offline" }
   or
   200:  { "status": "live",
           "url": "https://cdn.../hls/<session>/master.m3u8",
-          "expiresAt": "..." }        // signed cookie/token added with playback auth
+          "expiresAt": null }         // signed cookie/token added with playback auth
 
 POST /internal/mediamtx/auth            // called by MediaMTX on publish/read/playback/api/metrics/pprof
   body: { user, password, token, ip, action, path, protocol, id, query }

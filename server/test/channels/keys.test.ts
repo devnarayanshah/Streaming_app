@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { generateStreamKey, hashStreamKey, streamKeyMatches } from "./keys";
+import { generateStreamKey, hashStreamKey, streamKeyMatches } from "../../src/channels/keys";
 
 describe("stream keys", () => {
   test("generates unique URL-safe keys", () => {

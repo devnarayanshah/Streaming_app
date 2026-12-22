@@ -8,6 +8,13 @@
       "when": 1797432236057,
       "tag": "0000_condemned_malice",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797947589454,
+      "tag": "0001_small_sersi",
+      "breakpoints": true
     }
   ]
 }

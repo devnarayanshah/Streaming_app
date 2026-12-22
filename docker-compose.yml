@@ -79,6 +79,7 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       PUBLIC_INGEST_RTMP_URL: ${PUBLIC_INGEST_RTMP_URL:-rtmp://localhost:1935}
       PUBLIC_INGEST_SRT_URL: ${PUBLIC_INGEST_SRT_URL:-srt://localhost:8890}
+      PUBLIC_HLS_BASE_URL: ${PUBLIC_HLS_BASE_URL:-http://localhost:8080/hls}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
     volumes:
       - type: bind
@@ -169,6 +170,7 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       PUBLIC_INGEST_RTMP_URL: ${PUBLIC_INGEST_RTMP_URL:-rtmp://localhost:1935}
       PUBLIC_INGEST_SRT_URL: ${PUBLIC_INGEST_SRT_URL:-srt://localhost:8890}
+      PUBLIC_HLS_BASE_URL: ${PUBLIC_HLS_BASE_URL:-http://localhost:8080/hls}
       CORS_ORIGINS: ${PROD_CORS_ORIGINS:-http://localhost:3001}
     depends_on:
       postgres:

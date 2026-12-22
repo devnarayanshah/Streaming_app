@@ -81,6 +81,11 @@ services:
       PUBLIC_INGEST_SRT_URL: ${PUBLIC_INGEST_SRT_URL:-srt://localhost:8890}
       PUBLIC_HLS_BASE_URL: ${PUBLIC_HLS_BASE_URL:-http://localhost:8080/hls}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      MEDIA_HOOK_SECRET: ${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+      MEDIA_API_URL: http://media-dev:9997
+      MEDIA_NODE_ID: media-dev
+      RUN_RECONCILER: "true"
+      RECONCILER_INTERVAL_MS: ${RECONCILER_INTERVAL_MS:-2000}
     volumes:
       - type: bind
         source: ./server
@@ -106,6 +111,74 @@ services:
       - app-network
       - data-network
     mem_limit: 1g
+    logging: *default-logging
+
+  media-dev:
+    profiles: ["dev"]
+    image: bluenviron/mediamtx:1.23.0
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    # Only RTMP and SRT are published. The MediaMTX API, metrics, RTSP, and
+    # internal HLS listener stay on the app network and are never host-mapped.
+    ports:
+      - "127.0.0.1:${DEV_MEDIA_RTMP_PORT:-1935}:1935"
+      - "127.0.0.1:${DEV_MEDIA_SRT_PORT:-8890}:8890/udp"
+    environment:
+      MTX_AUTHHTTPADDRESS: http://backend-dev:8000/internal/mediamtx/auth?secret=${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+    volumes:
+      - type: bind
+        source: ./media/mediamtx.yml
+        target: /mediamtx.yml
+        read_only: true
+      - hls_dev:/hls
+    depends_on:
+      backend-dev:
+        condition: service_healthy
+    networks:
+      - app-network
+    mem_limit: 512m
+    logging: *default-logging
+
+  origin-dev:
+    profiles: ["dev"]
+    build:
+      context: ./origin
+      dockerfile: Dockerfile
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    command: ["bun", "run", "--watch", "src/index.ts"]
+    ports:
+      - "127.0.0.1:${DEV_ORIGIN_PORT:-8080}:8080"
+    environment:
+      NODE_ENV: development
+      PORT: 8080
+      HOST: 0.0.0.0
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      HLS_ROOT: /hls
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+    volumes:
+      - type: bind
+        source: ./origin/src
+        target: /app/src
+      - hls_dev:/hls
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - data-network
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - -e
+        - "fetch('http://127.0.0.1:8080/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    mem_limit: 256m
     logging: *default-logging
 
   frontend-prod:
@@ -168,10 +241,15 @@ services:
       HOST: 0.0.0.0
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
-      PUBLIC_INGEST_RTMP_URL: ${PUBLIC_INGEST_RTMP_URL:-rtmp://localhost:1935}
-      PUBLIC_INGEST_SRT_URL: ${PUBLIC_INGEST_SRT_URL:-srt://localhost:8890}
-      PUBLIC_HLS_BASE_URL: ${PUBLIC_HLS_BASE_URL:-http://localhost:8080/hls}
+      PUBLIC_INGEST_RTMP_URL: ${PROD_PUBLIC_INGEST_RTMP_URL:-rtmp://localhost:1936}
+      PUBLIC_INGEST_SRT_URL: ${PROD_PUBLIC_INGEST_SRT_URL:-srt://localhost:8891}
+      PUBLIC_HLS_BASE_URL: ${PROD_PUBLIC_HLS_BASE_URL:-http://localhost:8081/hls}
       CORS_ORIGINS: ${PROD_CORS_ORIGINS:-http://localhost:3001}
+      MEDIA_HOOK_SECRET: ${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+      MEDIA_API_URL: http://media-prod:9997
+      MEDIA_NODE_ID: media-prod
+      RUN_RECONCILER: "true"
+      RECONCILER_INTERVAL_MS: ${RECONCILER_INTERVAL_MS:-2000}
     depends_on:
       postgres:
         condition: service_healthy
@@ -196,6 +274,78 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     mem_limit: 1g
+    logging: *default-logging
+
+  media-prod:
+    profiles: ["prod"]
+    image: bluenviron/mediamtx:1.23.0
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    ports:
+      - "127.0.0.1:${PROD_MEDIA_RTMP_PORT:-1936}:1935"
+      - "127.0.0.1:${PROD_MEDIA_SRT_PORT:-8891}:8890/udp"
+    environment:
+      MTX_AUTHHTTPADDRESS: http://backend-prod:8000/internal/mediamtx/auth?secret=${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+    volumes:
+      - type: bind
+        source: ./media/mediamtx.yml
+        target: /mediamtx.yml
+        read_only: true
+      - hls_prod:/hls
+    depends_on:
+      backend-prod:
+        condition: service_healthy
+    networks:
+      - app-network
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    logging: *default-logging
+
+  origin-prod:
+    profiles: ["prod"]
+    build:
+      context: ./origin
+      dockerfile: Dockerfile
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    ports:
+      - "127.0.0.1:${PROD_ORIGIN_PORT:-8081}:8080"
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      HOST: 0.0.0.0
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      HLS_ROOT: /hls
+      CORS_ORIGINS: ${PROD_CORS_ORIGINS:-http://localhost:3001}
+    volumes:
+      - hls_prod:/hls
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - data-network
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - -e
+        - "fetch('http://127.0.0.1:8080/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 256m
     logging: *default-logging
 
   postgres:
@@ -263,6 +413,8 @@ volumes:
   frontend_cache:
   postgres_data:
   redis_data:
+  hls_dev:
+  hls_prod:
 
 networks:
   app-network:

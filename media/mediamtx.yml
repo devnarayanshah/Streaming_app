@@ -1,0 +1,63 @@
+# MediaMTX Phase 1 ingest node.
+#
+# Receives RTMP/SRT publishers, validates stream keys through the API auth
+# hook, and writes source-quality fMP4 HLS to /hls. The origin service serves
+# /hls/<sessionId>/... by looking up the session's internal path in Redis, so
+# the stream key never appears in a viewer-facing URL.
+#
+# authHTTPAddress is overridden per environment with MTX_AUTHHTTPADDRESS
+# (see docker-compose.yml) so the same file works in dev and prod.
+
+logLevel: info
+logDestinations: [stdout]
+logStructured: false
+
+# Internal control plane and metrics. Never publish these ports on the host.
+api: yes
+apiAddress: :9997
+metrics: yes
+metricsAddress: :9998
+pprof: no
+playback: no
+ui: no
+
+# Ingest protocols.
+rtmp: yes
+rtmpAddress: :1935
+srt: yes
+srtAddress: :8890
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+
+# Built-in HLS passthrough (Phase 1 only). The HTTP HLS listener is internal;
+# viewers read the files through the origin service.
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigins: ["*"]
+hlsAlwaysRemux: yes
+hlsVariant: fmp4
+hlsSegmentCount: 6
+hlsSegmentDuration: 2s
+hlsSegmentMaxSize: 100M
+hlsMuxerCloseAfter: 60s
+hlsDirectory: /hls
+
+# Not used in Phase 1. Keep them off so they do not open extra listeners.
+webrtc: no
+moq: no
+
+# Every action is authorized by the API. The API allows publish with a valid
+# active stream key and allows read/api/metrics only from private addresses.
+authMethod: http
+# Placeholder; docker-compose sets MTX_AUTHHTTPADDRESS with the shared secret.
+authHTTPAddress: http://backend-dev:8000/internal/mediamtx/auth
+
+pathDefaults:
+  source: publisher
+  overridePublisher: false
+  maxReaders: 0
+
+paths:
+  "~^live/[A-Za-z0-9_-]{16,128}$":
+    source: publisher

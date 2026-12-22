@@ -7,12 +7,18 @@ export type Config = {
   port: number;
   host: string;
   databaseUrl: string;
+  redisUrl: string;
   publicIngest: {
     rtmp: string;
     srt: string;
   };
   publicHlsBaseUrl: string;
   corsOrigins: string[];
+  mediaHookSecret: string;
+  mediaApiUrl: string;
+  mediaNodeId: string;
+  reconcilerIntervalMs: number;
+  runReconciler: boolean;
 };
 
 const emptyToUndefined = (value: unknown) => (value === "" ? undefined : value);
@@ -29,6 +35,11 @@ function parseUrlWithProtocols(value: string, protocols: string[]): boolean {
 const postgresUrlSchema = z.string().refine(
   (value) => parseUrlWithProtocols(value, ["postgres:", "postgresql:"]),
   "must be a postgres:// or postgresql:// URL",
+);
+
+const redisUrlSchema = z.string().refine(
+  (value) => parseUrlWithProtocols(value, ["redis:", "rediss:"]),
+  "must be a redis:// or rediss:// URL",
 );
 
 const httpUrlSchema = z
@@ -66,6 +77,7 @@ const envSchema = z.object({
   ),
   HOST: z.preprocess(emptyToUndefined, z.string().min(1).default("0.0.0.0")),
   DATABASE_URL: postgresUrlSchema,
+  REDIS_URL: redisUrlSchema,
   PUBLIC_INGEST_RTMP_URL: z.preprocess(
     emptyToUndefined,
     ingestUrlSchema(["rtmp:"]).default("rtmp://localhost:1935"),
@@ -79,6 +91,20 @@ const envSchema = z.object({
     httpUrlSchema.default("http://localhost:8080/hls"),
   ),
   CORS_ORIGINS: csvOriginsSchema,
+  MEDIA_HOOK_SECRET: z.string().min(32, "must be at least 32 characters"),
+  MEDIA_API_URL: z.preprocess(
+    emptyToUndefined,
+    httpUrlSchema.default("http://localhost:9997"),
+  ),
+  MEDIA_NODE_ID: z.preprocess(emptyToUndefined, z.string().min(1).default("media-1")),
+  RECONCILER_INTERVAL_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(500).max(60_000).default(2000),
+  ),
+  RUN_RECONCILER: z.preprocess(
+    emptyToUndefined,
+    z.enum(["true", "false"]).default("true"),
+  ),
 });
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -96,11 +122,17 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     port: value.PORT,
     host: value.HOST,
     databaseUrl: value.DATABASE_URL,
+    redisUrl: value.REDIS_URL,
     publicIngest: {
       rtmp: value.PUBLIC_INGEST_RTMP_URL,
       srt: value.PUBLIC_INGEST_SRT_URL,
     },
     publicHlsBaseUrl: value.PUBLIC_HLS_BASE_URL,
     corsOrigins: value.CORS_ORIGINS,
+    mediaHookSecret: value.MEDIA_HOOK_SECRET,
+    mediaApiUrl: value.MEDIA_API_URL,
+    mediaNodeId: value.MEDIA_NODE_ID,
+    reconcilerIntervalMs: value.RECONCILER_INTERVAL_MS,
+    runReconciler: value.RUN_RECONCILER === "true",
   };
 }

@@ -3,13 +3,23 @@ import { Elysia } from "elysia";
 import type { Config } from "./config/env";
 import type { Db } from "./db/client";
 import { errorBody } from "./http/errors";
+import { ingestRoutes } from "./ingest/routes";
+import type { MediaStore } from "./media/store";
 import { playbackRoutes } from "./playback/routes";
 import { streamRoutes } from "./streams/routes";
 import { systemRoutes } from "./system/routes";
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 
-export function buildApp({ db, config }: { db: Db; config: Config }) {
+export function buildApp({
+  db,
+  config,
+  mediaStore,
+}: {
+  db: Db;
+  config: Config;
+  mediaStore: MediaStore;
+}) {
   return new Elysia()
     .use(
       cors({
@@ -58,5 +68,6 @@ export function buildApp({ db, config }: { db: Db; config: Config }) {
     })
     .use(systemRoutes({ db }))
     .use(streamRoutes({ db }))
-    .use(playbackRoutes({ db, config }));
+    .use(playbackRoutes({ db, config }))
+    .use(ingestRoutes({ db, config, mediaStore }));
 }

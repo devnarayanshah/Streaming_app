@@ -13,11 +13,13 @@ player details for the first milestone are in [LIVE-PIPELINE.md](LIVE-PIPELINE.m
 - A creator can publish from OBS over RTMP or SRT and go live.
 - A viewer can watch in the browser with adaptive bitrate, fast startup, and
   recovery from network hiccups.
-- **Existing live playback does not depend on the control plane.** If the API,
-  Postgres, or Redis goes down, viewers already watching keep watching and
-  active FFmpeg workers keep writing segments. Starting a new stream, a new
-  worker, or an encoder reconnect needs the control plane (auth hook/outbox/
-  queue). The control plane is eventually consistent and repairs itself.
+- **Existing live playback does not depend on the control plane.** If the API
+  or Postgres goes down, viewers already watching keep watching and active
+  media processes keep running. A short Redis outage is bridged by the
+  origin's bounded in-memory mapping cache; longer outages stop new
+  authorization and reconciliation. Starting a new stream, a new worker, or an
+  encoder reconnect needs the control plane (auth hook/outbox/queue). The
+  control plane is eventually consistent and repairs itself.
 - Ingest, media nodes (worker + origin), CDN, and the API scale independently.
   Worker and origin scale as one unit because they share local disk.
 - One Docker Compose stack is enough for dev and a small single-node deploy.
@@ -41,11 +43,11 @@ build them in the first milestone.
 | Ingest media server | **MediaMTX** | Single Go binary, RTMP/SRT/WebRTC/HLS, HTTP hooks, Prometheus metrics, trivial Docker setup | LL-HLS/WebRTC at scale or multi-node ingest: evaluate OvenMediaEngine |
 | Transcoding | **Separate FFmpeg worker service** | CPU/GPU isolation from API and ingest; scales on its own axis; a crash only affects one stream | GPU pool or per-title encoding later; same architecture |
 | Packaging | **HLS with CMAF/fMP4 segments** | Universal browser support via hls.js, simple CDN caching, easy ABR | Low-latency: LL-HLS first (needs a real LL-HLS packager; FFmpeg's HLS muxer does not produce it), WebRTC only if sub-second is a product requirement |
-| Delivery | **nginx/Caddy origin + CDN** | Segments are static files; never serve them through Next.js or Elysia | Multi-CDN or edge compute later |
+| Delivery | **Static origin service + CDN** | Segments are static files; never serve them through Next.js or Elysia. Phase 1 uses the small Bun origin in `origin/`; nginx/Caddy can replace it when richer TLS/egress features are needed | Multi-CDN or edge compute later |
 | Player | **hls.js, native HLS fallback on Safari/iOS** | Works everywhere with the same manifests | Native/webview apps later |
 | Control plane | **Elysia API + Postgres + Redis** | Postgres is the source of truth; Redis handles hot state, queues, pub/sub | Postgres read replicas, Redis Sentinel/Cluster at scale |
 | Queue | **Redis Streams with consumer groups + worker leases/fencing** | Already have Redis; enough for transcode job starts and lifecycle events. Long-running jobs use leases/heartbeats, not pending-until-finished messages. Redis Pub/Sub is ephemeral fanout (chat/live events) only; not a job queue | Short-job workflows wanting built-in retries/dashboards: BullMQ behind the Queue port; multi-language/complex routing or broker isolation: RabbitMQ/NATS/SQS |
-| Hot segment storage | **Local NVMe shared by worker and origin on the same media node** | Low latency, high IOPS, no object-store round trip per segment; FFmpeg writes locally and the local origin serves it | DVR/VOD: upload segments continuously to S3/MinIO |
+| Hot segment storage | **Local NVMe shared by ingest/worker and origin on the same media node** | Low latency, high IOPS, no object-store round trip per segment; MediaMTX (Phase 1) or FFmpeg (Phase 2) writes locally and the local origin serves it | DVR/VOD: upload segments continuously to S3/MinIO |
 | VOD/recording storage | **Object storage (MinIO locally, S3 in prod)** | Cheap, durable, lifecycle policies; metadata in Postgres | Storage work is deferred |
 | DB access | **Migrations + typed query layer (Drizzle or SQL)** | Schema changes are explicit; no ORM magic on hot paths | Pick at implementation time; not an architectural blocker |
 
@@ -85,14 +87,16 @@ design and tradeoff table are in
 ```mermaid
 flowchart LR
   OBS[OBS / encoder] -->|RTMP / SRT| ING[MediaMTX ingest]
-  ING -->|HTTP hooks| API[Elysia API]
+  ING -->|HTTP auth hook| API[Elysia API]
+  API -. poll paths .-> ING
   API --> PG[(Postgres)]
   API --> REDIS[(Redis)]
   API -. enqueue .-> Q[[Redis Streams]]
-  Q -. job .-> W[FFmpeg worker]
+  Q -. job .-> W[FFmpeg worker, Phase 2]
   ING -->|RTSP/SRT, private| W
-  W -->|HLS files, atomic rename| HOT[(Origin disk on same node)]
-  HOT --> ORIGIN[nginx / Caddy]
+  ING -->|Phase 1: built-in fMP4 HLS| HOT[(Origin disk on same node)]
+  W -->|Phase 2: HLS files, atomic rename| HOT
+  HOT --> ORIGIN[Origin service]
   ORIGIN --> CDN[CDN in prod]
   CDN --> WEB[Next.js + hls.js]
   API --> WEB
@@ -108,36 +112,65 @@ Two planes, kept separate on purpose:
 
 ### Live flow
 
-Phase 1 uses MediaMTX's built-in HLS passthrough (source quality) so we can
-test ingest, keys, hooks, and the player quickly. Phase 2 switches playback to
-the worker ladder described below; never run both HLS outputs on one path.
+**Phase 1 (implemented)** uses MediaMTX's built-in fMP4 HLS passthrough
+(source quality) so ingest, keys, lifecycle, origin, and playback APIs can be
+tested before the transcode ladder exists. Phase 2 switches playback to the
+worker ladder; never run both HLS outputs on one path.
 
 1. A channel owns a persistent stream key (hashed at rest, shown once,
-   rotatable). Phase 1 seeds a bootstrap channel/key; auth comes later. A
-   stream is the channel's broadcast metadata; a stream session is one actual
-   ingest run.
-2. OBS publishes to MediaMTX with that key. MediaMTX calls the API auth hook
-   (`action=publish`; also `read` for the worker) to accept or reject.
-3. On publish, a small event shipper wired to MediaMTX's ready hook adds an
-   event ID + HMAC/timestamp and calls the API (MediaMTX's raw hooks have no
-   event ID or retry queue). The API deduplicates it, creates a
-   `stream_session` in `ingesting`, and writes a transcode job to an outbox
-   row in the same transaction; a dispatcher pushes it to Redis Streams.
-4. A worker claims the job with a lease/fencing token, probes the source with
+   rotatable). Phase 1 seeds a bootstrap channel/key with `bun run db:seed`;
+   auth comes later. A stream is the channel's broadcast metadata; a stream
+   session is one actual ingest run.
+2. OBS publishes to MediaMTX (`rtmp://.../live/<key>` or
+   `srt://...?streamid=publish:live/<key>`). MediaMTX calls the API auth hook
+   (`POST /internal/mediamtx/auth?secret=...`) for `action=publish`; reads,
+   API, and metrics are allowed only from private addresses and
+   playback/pprof/ui are denied.
+3. On a valid key, the API creates a `stream_sessions` row in `ingesting`,
+   rejects a second active session for the same channel, and stores
+   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL. MediaMTX writes
+   its built-in HLS files under `/hls/live/<key>/` on the node's local volume.
+4. Because MediaMTX 1.23's distroless image has no shell for `runOn*` hooks,
+   each API node runs a reconciler scoped to its `MEDIA_NODE_ID`. Under a
+   Redis compare-and-expire lease it polls MediaMTX `/v3/paths/list`, marks
+   ready sessions `live`, and marks disappeared sessions `offline` (or
+   `errored` if the path never became ready within the startup grace window).
+   If MediaMTX is temporarily unreachable the reconciler leaves sessions alone
+   and tries again next tick.
+5. The origin service (`origin/`) serves `/hls/<sessionId>/<file>` by reading
+   the Redis mapping and then the shared HLS volume. The viewer URL is
+   `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8`; it never contains the stream
+   key. The origin validates the session UUID and file name, supports GET,
+   HEAD, OPTIONS, CORS allowlist, and single byte ranges, and sets no-store
+   headers on playlists/errors and short caching on segments. It caches the
+   last valid mapping for a bounded stale window so a brief Redis blip does
+   not interrupt active playback, while still re-checking Redis on every
+   request when healthy.
+6. Once the API reports `live`, `/api/streams/:id/playback` returns that
+   session-scoped URL. The player fetches playlists and segments from the
+   origin/CDN with no API in the data path. On unpublish, MediaMTX drops the
+   path; the reconciler marks the session `offline` and deletes the Redis
+   mapping, after which the origin returns 404 for that session.
+
+**Phase 2+ target** replaces MediaMTX's built-in HLS with the FFmpeg worker
+ladder and adds reliable event delivery:
+
+1. A small event shipper wired to MediaMTX's ready/unready hooks adds an event
+   ID + HMAC/timestamp and calls the API (MediaMTX's raw hooks have no event
+   ID or retry queue). The API deduplicates events, moves lifecycle state, and
+   writes a transcode job to an outbox row in the same transaction; a
+   dispatcher pushes it to Redis Streams.
+2. A worker claims the job with a lease/fencing token, probes the source with
    `ffprobe`, then starts FFmpeg reading from MediaMTX over RTSP/SRT on the
    private network. It encodes the rendition ladder into a per-attempt
    directory on local NVMe and atomically updates a worker-generated master
    playlist. The origin on the **same node** serves those files.
-5. The API resolves playback info: offline until a session is live, then the
-   session master URL (plus signed cookie/token later). The player fetches
-   playlists and segments from the origin/CDN and runs ABR.
-6. On unpublish, the event shipper notifies the API. It enters `ending` with a
-   short grace window for reconnects, then stops the worker, releases the
-   lease, finalizes recording uploads, and marks `offline`. If FFmpeg crashes,
-   the supervisor restarts in a new attempt directory and swaps the master
-   atomically instead of overwriting a live playlist. A periodic reconciler
-   compares MediaMTX paths, worker leases/heartbeats, playlists, and DB state
-   to fix missed events.
+3. On disconnect the API enters `ending` with a short grace window for encoder
+   reconnects, then stops the worker, releases the lease, finalizes recording
+   uploads, and marks `offline`. If FFmpeg crashes, the supervisor restarts in
+   a new attempt directory and swaps the master atomically instead of
+   overwriting a live playlist. The reconciler compares MediaMTX paths, worker
+   leases/heartbeats, playlists, and DB state to fix missed events.
 
 ## Services in the repo
 
@@ -145,10 +178,10 @@ Target layout (new services are added as we reach them, not all at once):
 
 ```
 client/    Next.js web app and player
-server/    Elysia control-plane API (stream lifecycle, keys, playback info)
+server/    Elysia control-plane API (stream lifecycle, keys, playback info, auth hook, reconciler)
 worker/    FFmpeg transcoder worker + supervisor (Phase 2)
 media/     MediaMTX configuration (Phase 1)
-origin/    nginx or Caddy static HLS config (Phase 2)
+origin/    Bun HLS origin service (Phase 1; can be replaced/extended by nginx/Caddy later)
 docs/      Architecture and streaming docs
 ```
 
@@ -161,10 +194,11 @@ Why separate deployables:
 - **Media** is network/stream-bound and has its own lifecycle. Restarting the
   API must not drop live publishers (though new publishes/reconnects need the
   auth hook).
-- **Origin** is disk/egress-bound. It should be a dumb static file server, not
-  an application server. **Worker + origin form one placement unit (media
-  node) sharing local NVMe**; do not split them across hosts with NFS for the
-  hot path.
+- **Origin** is disk/egress-bound. It should be a small static file server,
+  not an application server; Phase 1's Bun service only resolves a session
+  mapping and streams files. **Media ingest/worker + origin form one placement
+  unit on a node sharing local disk**; do not split them across hosts with NFS
+  for the hot path.
 
 Do not put transcoding in `server/`, and do not serve video segments through
 `client/` or `server/`.
@@ -180,34 +214,39 @@ segments or manifests in the database.
 | `stream_keys` | Ingest credentials | Store a hash, not the raw key; support revoke + rotation; key shown once |
 | `streams` | Logical stream (creator's broadcast) | Title, watch page, timestamps; does not mint a key per call |
 | `stream_sessions` | One ingest run | Codec/resolution/fps source info, ingest/media node, attempt, status, error, timestamps; one active per channel |
-| `webhook_events` | Dedupe/audit of signed hooks | `event_id` primary key; retention/purge policy; event shipper supplies event IDs because MediaMTX does not |
+| `webhook_events` | Dedupe/audit of signed hooks (Phase 2+; not written by Phase 1 reconciler) | `event_id` primary key; retention/purge policy; event shipper supplies event IDs because MediaMTX does not |
 | `outbox` | Reliable side effects (e.g. enqueue transcode job) | Written in the same transaction as state changes; dispatcher retries to Redis |
 | `recordings` | VOD metadata (later) | Unique per session; object storage keys, duration, status |
 
 Redis keys (examples, namespaced):
 
-- `live:session:{id}` — live state cache with TTL
-- `stream:jobs` — Redis Stream of transcode/lifecycle jobs
-- `presence:viewers:{stream_id}` — approximate viewer tracking
-- `ratelimit:{scope}:{id}` — counters
+- `hls:session:{session_id}` — maps a public session to MediaMTX's internal `live/<key>` path (TTL; deleted when the session ends)
+- `reconciler:stream-sessions:{media_node_id}` — compare-and-expire lease so one API replica per media node reconciles at a time
+- `live:session:{id}` — live state cache with TTL (later)
+- `stream:jobs` — Redis Stream of transcode/lifecycle jobs (Phase 2)
+- `presence:viewers:{stream_id}` — approximate viewer tracking (later)
+- `ratelimit:{scope}:{id}` — counters (later)
 
 ## Initial API surface
 
-| Method | Path | Purpose |
-|---|---|---|
-| `POST` | `/api/streams` | Create/update stream metadata; no key or playback URL in the response |
-| `POST` | `/api/channels/:id/stream-key` | Create/rotate channel key and return ingest URLs once (behind auth later; Phase 1 bootstrap) |
-| `GET` | `/api/streams/:id` | Stream status, live session, available renditions |
-| `GET` | `/api/streams/:id/playback` | `offline`, or live session URL/token/cookie info; resolved at watch time |
-| `POST` | `/internal/mediamtx/auth` | MediaMTX auth hook for publish/read/playback/api/metrics/pprof |
-| `POST` | `/internal/hooks/ingest` | Signed, timestamped, idempotent ingest events from the event shipper |
-| `POST` | `/internal/hooks/worker` | Signed worker heartbeat/status/attempt events |
-| `GET` | `/health` | Liveness/readiness |
-| `GET` | `/metrics` | Prometheus metrics |
+| Method | Path | Purpose | Status |
+|---|---|---|---|
+| `POST` | `/api/streams` | Create/update the channel's single stream; no key or playback URL in the response | implemented |
+| `POST` | `/api/channels/:id/stream-key` | Create/rotate channel key and return ingest URLs once | planned behind auth; `db:seed --rotate` for now |
+| `GET` | `/api/streams/:id` | Stream status, active session, available renditions | implemented |
+| `GET` | `/api/streams/:id/playback` | `offline`, or live session URL (`.../index.m3u8` in Phase 1) | implemented |
+| `POST` | `/internal/mediamtx/auth` | MediaMTX auth hook for publish/read/playback/api/metrics/pprof | implemented |
+| `POST` | `/internal/hooks/ingest` | Signed, timestamped, idempotent ingest events from the event shipper | planned (Phase 2+) |
+| `POST` | `/internal/hooks/worker` | Signed worker heartbeat/status/attempt events | planned (Phase 2) |
+| `GET` | `/health` | Liveness (no database dependency) | implemented |
+| `GET` | `/ready` | Readiness (database check) | implemented |
+| `GET` | `/metrics` | Prometheus metrics | planned |
 
-`/internal/*` endpoints live only on the private network with HMAC/shared
-secret + replay window. MediaMTX's raw hooks have no event ID, so our event
-shipper generates and signs one. Auth, chat, and catalog endpoints come later.
+`/internal/*` endpoints live only on the private network. The auth hook
+requires the `MEDIA_HOOK_SECRET` query secret and enforces publish key checks
+and private-IP checks per action. Future signed hooks will use HMAC + a replay
+window; MediaMTX's raw hooks have no event ID, so our event shipper generates
+one. Auth, chat, and catalog endpoints come later.
 
 ## Lifecycle and consistency
 
@@ -222,7 +261,10 @@ created → ingesting → transcoding → live → ending → offline
 Rules:
 
 - Every transition is idempotent and validated (no `ending → live` without a
-  new session); use compare-and-set, not read-modify-write.
+  new session); use compare-and-set, not read-modify-write. Phase 1 enforces
+  `ingesting → live` and `active → offline|errored` with conditional SQL
+  updates; the per-node reconciler runs under a Redis lock and cleans up the
+  Redis session mapping after finalizing.
 - External side effects (enqueue job, update cache, send event) go through the
   `outbox` table + dispatcher, or are safely retryable. Do not rely on "DB
   commit then publish" without reconciliation.
@@ -289,9 +331,9 @@ hardware:
 
 | Failure | Expected behavior |
 |---|---|
-| API down | Existing playback and active workers keep running; new publishes/reconnects fail auth, no new jobs start, playback info unavailable; reconcile when back |
+| API down | Existing playback keeps running (origin needs only Redis + disk); new publishes/reconnects fail auth, no new jobs start, playback info unavailable; reconcile when back |
 | Postgres down | Control plane degrades; existing media path unaffected; new auth/state changes fail; reconcile when back |
-| Redis down | Queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
+| Redis down | Origin serves active playback from its bounded local mapping cache; new auth bindings fail, reconciler pauses, queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
 | MediaMTX/ingest node down | Publishers drop and must reconnect to an available node; workers see input failure and retry/degrade |
 | Worker/FFmpeg crash | Lease expires or supervisor restarts into a new attempt with backoff/master swap; session `degraded`; alert |
 | Media node (worker+origin) down | Session ends/restarts on another media node with a new path; playback info updates; players reload |
@@ -327,9 +369,16 @@ should become an integration test or a runbook item as the feature lands.
 - Worker `action=read` auth allowed only on private network/internal credential.
 - Server restart must not invalidate stream keys (no in-memory keys in prod).
 - Phase 1 MediaMTX built-in HLS must not expose the ingest path containing the
-  stream key to viewers; proxy/rewrite behind an origin with a public session
-  path or hide the key. In Phase 2 playback paths are session-scoped and
-  separate from ingest keys.
+  stream key to viewers. The origin resolves `/hls/<sessionId>/...` through
+  Redis to the internal path, so keys never appear in playback URLs. Phase 2
+  playback paths are session-scoped and separate from ingest keys as well.
+- Phase 1 publisher reconnect after disconnect creates a new session after
+  the reconciler finalizes the old one (or after the 20s startup grace if the
+  stream never became ready); a short reconnect grace window is Phase 2 work.
+- Phase 1 MediaMTX leaves root-owned init files/playlists after a muxer closes;
+  newly started sessions overwrite playlists and use new hash-prefixed init
+  segments, so playback stays correct, but a disk sweeper is still needed
+  before long-running multi-tenant use.
 - RTMPS/SRT TLS/passphrase and port reachability from outside the LAN.
 
 ### Transcode and packaging
@@ -371,7 +420,9 @@ should become an integration test or a runbook item as the feature lands.
 ### Delivery and playback
 
 - Playlist caching: short TTL for playlists/master, immutable session/attempt
-  segment paths; LL-HLS blocking reload semantics if we add LL-HLS.
+  segment paths; LL-HLS blocking reload semantics if we add LL-HLS. Phase 1
+  serves playlists with `no-store` and segments with `max-age=300`; Phase 2
+  session/attempt paths can use long immutable caching.
 - Segment 404/race during start/end: retry, keep window + retention margin,
   return proper 404 after eviction.
 - CORS/preflight, correct `Content-Type` for `.m3u8`/`.m4s`, `playsInline` on
@@ -463,10 +514,15 @@ Minimum instrumentation:
 
 - **Unit:** state transitions, webhook verification/dedupe/replay, playlist/
   master generation, token signing, key hashing/rotation, ladder selection.
-- **Integration:** start MediaMTX + worker + origin, publish a synthetic
-  stream with `ffmpeg -f lavfi`, assert playlists exist, segments are
-  decodable with `ffprobe`, auth allow/deny works, CORS/cache headers correct,
-  and rendition switches work. Run the real FFmpeg reference command in CI.
+  Current `server/test/` and `origin/test/` suites cover config/env parsing,
+  stream API validation, auth hook and private-IP rules, reconciler planning,
+  origin path/range/CORS behavior, and Redis mapping fallback.
+- **Integration:** start MediaMTX + origin (plus worker from Phase 2), publish
+  a synthetic stream with `ffmpeg -f lavfi` over RTMP and SRT, assert playlists
+  exist, segments are decodable with `ffprobe`, auth allow/deny works (wrong
+  key, duplicate publisher), CORS/cache headers are correct, and rendition
+  switches work. Run the real FFmpeg reference command in CI. The Phase 1
+  RTMP/SRT flow has been verified manually end to end; automate it next.
 - **Soak:** 2h+ synthetic stream; watch RSS, disk, segment duration drift, A/V
   sync, sweeper behavior.
 - **Failure injection:** kill FFmpeg (new attempt/player recovery), drop
@@ -481,10 +537,14 @@ Minimum instrumentation:
 ## Delivery phases
 
 **Phase 1 — live source to browser**
-MediaMTX (RTMP/SRT + built-in HLS passthrough) in Compose, a persisted
-bootstrap channel/key, event-shipper hooks, a watch page with hls.js, and
-live/offline status. Success: OBS publishes, two browsers watch with source
-quality, reconnect works, keys survive API restart.
+Implemented: MediaMTX 1.23.0 (RTMP/SRT + built-in fMP4 HLS passthrough) in
+Compose, persisted bootstrap channel/key, stream/playback API, auth hook,
+per-node path reconciler, and the session-scoped origin. Remaining: the watch
+page with hls.js and an OBS acceptance pass. Event-shipper hooks are replaced
+in Phase 1 by reconciler polling because the pinned MediaMTX image is
+distroless; signed hooks land with Phase 2/3. Success: OBS publishes, viewers
+watch source quality without the stream key reaching them, keys survive API
+restart, and disconnect/reconnect updates status.
 
 **Phase 2 — transcode ladder and ABR**
 Worker service with ffprobe preflight, FFmpeg supervisor + attempt directories,

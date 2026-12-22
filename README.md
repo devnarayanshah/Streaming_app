@@ -1,19 +1,21 @@
 # Streaming App
 
-A self-hosted live streaming platform (Twitch/YouTube shape), currently in the
-scaffold phase.
+A self-hosted live streaming platform (Twitch/YouTube shape). The control
+plane, Phase 1 ingest, and session-scoped HLS playback are in place; the watch
+page is next.
 
 The app is:
 
 - **`client/`** — Next.js 16 web app and player (App Router, Turbopack, Tailwind CSS 4)
-- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, playback info)
+- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, auth hook, reconciler, playback info)
+- **`media/`** — MediaMTX config for RTMP/SRT ingest and built-in fMP4 HLS passthrough
+- **`origin/`** — Bun HLS origin resolving `/hls/<sessionId>/...` through Redis and serving files from the shared HLS volume
 - **Postgres 17** — durable state
-- **Redis 7** — live state, queues, pub/sub (wired up next)
+- **Redis 7** — session-to-media mappings, reconciler leases, and later queues/presence
 
-The media path adds dedicated pieces as we build it: MediaMTX for RTMP/SRT
-ingest, an FFmpeg worker for transcoding, and an origin server for HLS.
-Next.js and Elysia stay out of the media path — they do not ingest, transcode,
-or serve video segments.
+The media path later adds an FFmpeg worker for the transcode ladder. Next.js
+and Elysia stay out of the media path — they do not ingest, transcode, or serve
+video segments.
 
 Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design,
 [docs/PRODUCTION.md](docs/PRODUCTION.md) for the end-to-end production build
@@ -25,9 +27,10 @@ healthchecks, and a small image that installs dependencies into a volume. The
 `prod` profile builds hardened standalone images. The two use separate host
 ports, so you can run either one — or both at once.
 
-> **Status:** early scaffold. The frontend is still the Create Next App screen
-> and the API only exposes `/` and `/health`. See [Roadmap](#roadmap) and
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> **Status:** Phase 1 media path works end to end (RTMP/SRT publish, auth hook,
+> live/offline reconciliation, origin delivery). The frontend is still the
+> Create Next App screen; the Next.js watch page with hls.js is next. See
+> [Roadmap](#roadmap) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -63,11 +66,12 @@ ports, so you can run either one — or both at once.
 cp .env.example .env
 ```
 
-Generate two secrets and put them in `.env`:
+Generate three secrets and put them in `.env`:
 
 ```bash
 openssl rand -hex 32   # POSTGRES_PASSWORD
 openssl rand -hex 32   # REDIS_PASSWORD
+openssl rand -hex 32   # MEDIA_HOOK_SECRET
 ```
 
 Set `UID` and `GID` to your host user so bind-mounted files stay editable:
@@ -93,14 +97,15 @@ make prod-fg    # production stack, foreground logs
 first start installs `client/node_modules` and `server/node_modules` into
 volumes (about 10–30 seconds). Later starts reuse them.
 
-| Environment | Frontend | API |
-|---|---|---|
-| dev | http://localhost:3000 | http://localhost:8000 |
-| prod | http://localhost:3001 | http://localhost:8001 |
+| Environment | Frontend | API | Origin | RTMP ingest | SRT ingest |
+|---|---|---|---|---|---|
+| dev | http://localhost:3000 | http://localhost:8000 | http://localhost:8080 | `rtmp://localhost:1935/live` | `srt://localhost:8890` |
+| prod | http://localhost:3001 | http://localhost:8001 | http://localhost:8081 | `rtmp://localhost:1936/live` | `srt://localhost:8891` |
 
 Dev and prod use different host ports, so `make dev` and `make prod` can run at
 the same time. Postgres (`127.0.0.1:5432`) and Redis (`127.0.0.1:6379`) are
-shared by both.
+shared by both; each profile also has its own `media`/`origin` pair and HLS
+volume (`hls_dev` / `hls_prod`).
 
 ### 3. Stop it
 
@@ -124,15 +129,21 @@ make clean         # stop everything and delete volumes (DB + deps)
 |---|---|---|---|---|
 | `frontend-dev` | `client/Dockerfile` → `development` | `127.0.0.1:3000` | `dev` | Turbopack HMR, bind-mounted source |
 | `backend-dev` | `server/Dockerfile` → `development` | `127.0.0.1:8000` | `dev` | `bun --watch` |
+| `media-dev` | `bluenviron/mediamtx:1.23.0` | `127.0.0.1:1935` TCP (RTMP), `127.0.0.1:8890` UDP (SRT) | `dev` | Ingest + built-in HLS into `hls_dev`; API/metrics stay internal |
+| `origin-dev` | `origin/Dockerfile` | `127.0.0.1:8080` | `dev` | Bun HLS origin, bind-mounted source, reads `hls_dev` |
 | `postgres` | `postgres:17-alpine` | `127.0.0.1:5432` | all | Named volume `postgres_data` |
 | `redis` | `redis:7-alpine` | `127.0.0.1:6379` | all | Password + AOF, volume `redis_data` |
 | `frontend-prod` | `client/Dockerfile` → `production` | `127.0.0.1:3001` | `prod` | Next standalone |
-| `backend-prod` | `server/Dockerfile` → `production` | `127.0.0.1:8001` | `prod` | Production deps only |
+| `backend-prod` | `server/Dockerfile` → `production` | `127.0.0.1:8001` | `prod` | Production deps only, scoped to `MEDIA_NODE_ID=media-prod` |
+| `media-prod` | `bluenviron/mediamtx:1.23.0` | `127.0.0.1:1936` TCP (RTMP), `127.0.0.1:8891` UDP (SRT) | `prod` | Read-only rootfs, `hls_prod` |
+| `origin-prod` | `origin/Dockerfile` | `127.0.0.1:8081` | `prod` | Read-only rootfs, `hls_prod` |
 
 All host ports are bound to loopback only. Containers talk to each other over
-the Compose networks (`app-network`, plus `data-network` for Postgres/Redis;
-only the backend joins `data-network`). Dev and prod use different host ports,
-so both profiles can run side by side.
+the Compose networks (`app-network` for frontend/backend/media, `data-network`
+for Postgres/Redis/origin). MediaMTX's RTSP (8554), API (9997), metrics (9998),
+and HLS listener (8888) are never host-mapped; the origin is the only HLS
+listener viewers use. Dev and prod use different host ports, so both profiles
+can run side by side.
 
 The data network is deliberately **not** `internal: true`. Docker does not
 publish ports for containers attached only to an internal network, which made
@@ -153,14 +164,29 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `POSTGRES_USER` | yes | — | Database user |
 | `POSTGRES_PASSWORD` | yes | — | Database password |
 | `REDIS_PASSWORD` | yes | — | Redis `requirepass` value |
+| `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL |
 | `NEXT_PUBLIC_API_URL` | no | `http://localhost:8000` | API URL used by the browser in dev |
 | `PROD_NEXT_PUBLIC_API_URL` | no | `http://localhost:8001` | API URL baked into the prod frontend build |
 | `DEV_FRONTEND_PORT` | no | `3000` | Host port for the dev frontend |
 | `DEV_BACKEND_PORT` | no | `8000` | Host port for the dev API |
+| `DEV_ORIGIN_PORT` | no | `8080` | Host port for the dev HLS origin |
+| `DEV_MEDIA_RTMP_PORT` | no | `1935` | Host port for dev RTMP ingest |
+| `DEV_MEDIA_SRT_PORT` | no | `8890` | Host port for dev SRT ingest (UDP) |
 | `PROD_FRONTEND_PORT` | no | `3001` | Host port for the prod frontend |
 | `PROD_BACKEND_PORT` | no | `8001` | Host port for the prod API |
+| `PROD_ORIGIN_PORT` | no | `8081` | Host port for the prod HLS origin |
+| `PROD_MEDIA_RTMP_PORT` | no | `1936` | Host port for prod RTMP ingest |
+| `PROD_MEDIA_SRT_PORT` | no | `8891` | Host port for prod SRT ingest (UDP) |
 | `POSTGRES_PORT` | no | `5432` | Host port for Postgres |
 | `REDIS_PORT` | no | `6379` | Host port for Redis |
+| `PUBLIC_INGEST_RTMP_URL` | no | `rtmp://localhost:1935` | Public dev RTMP base returned to creators |
+| `PUBLIC_INGEST_SRT_URL` | no | `srt://localhost:8890` | Public dev SRT base returned to creators |
+| `PUBLIC_HLS_BASE_URL` | no | `http://localhost:8080/hls` | Public dev HLS base; playback URLs append `/<sessionId>/index.m3u8` |
+| `PROD_PUBLIC_INGEST_RTMP_URL` | no | `rtmp://localhost:1936` | Public prod RTMP base |
+| `PROD_PUBLIC_INGEST_SRT_URL` | no | `srt://localhost:8891` | Public prod SRT base |
+| `PROD_PUBLIC_HLS_BASE_URL` | no | `http://localhost:8081/hls` | Public prod HLS base |
+| `RECONCILER_INTERVAL_MS` | no | `2000` | Reconciler poll interval for both profiles |
+| `CORS_ORIGINS` / `PROD_CORS_ORIGINS` | no | `http://localhost:3000` / `3001` | Origin allowlists for API + HLS origin |
 | `UID` | no | `1000` | Host user id for dev bind mounts |
 | `GID` | no | `1000` | Host group id for dev bind mounts |
 
@@ -168,8 +194,12 @@ If you change `PROD_BACKEND_PORT`, also set `PROD_NEXT_PUBLIC_API_URL` to the
 matching URL before rebuilding the prod frontend.
 
 Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
-`PORT`, and `HOST`; the frontend receives `INTERNAL_API_URL` for
-container-to-container calls.
+`PORT`, `HOST`, `MEDIA_API_URL` (`http://media-dev:9997` or
+`http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`), and
+`RUN_RECONCILER=true`. The origin receives `REDIS_URL`, `HLS_ROOT=/hls`, and
+`CORS_ORIGINS`. The frontend receives `INTERNAL_API_URL` for
+container-to-container calls. Running the server outside Compose requires the
+additional variables listed in `server/.env.example` and `origin/.env.example`.
 
 > `NEXT_PUBLIC_*` variables are inlined at **build time**. Changing
 > `NEXT_PUBLIC_API_URL` or `PROD_NEXT_PUBLIC_API_URL` requires rebuilding the
@@ -200,11 +230,31 @@ Streaming_app/
 ├── server/                     # Elysia.js control-plane API
 │   ├── Dockerfile              # development / production stages
 │   ├── docker-entrypoint.dev.sh# installs deps into the dev volume
-│   ├── src/index.ts            # Elysia entrypoint
+│   ├── migrations/             # drizzle-kit SQL migrations
+│   ├── src/
+│   │   ├── index.ts            # bootstrap: config, DB, Redis, reconciler
+│   │   ├── app.ts              # Elysia app + route mounts + CORS/errors
+│   │   ├── config/             # Zod env parsing
+│   │   ├── db/                 # Drizzle schema/client
+│   │   ├── channels/           # channels, key hashing/rotation, ingest URLs
+│   │   ├── streams/            # stream/session lifecycle + HTTP routes
+│   │   ├── playback/           # playback URL resolution + HTTP routes
+│   │   ├── ingest/             # MediaMTX auth hook + per-node reconciler
+│   │   ├── media/              # MediaMTX API client + Redis session store
+│   │   ├── redis/              # ioredis client
+│   │   ├── http/               # validation, errors, secret comparison
+│   │   ├── scripts/            # db:migrate, db:seed
+│   │   └── system/             # /health, /ready
+│   ├── test/                   # bun:test suites (separate from src)
 │   └── package.json
-├── media/                      # (planned) MediaMTX ingest config
-├── worker/                     # (planned) FFmpeg transcoder worker
-└── origin/                     # (planned) nginx/Caddy HLS origin
+├── media/
+│   └── mediamtx.yml            # Phase 1 MediaMTX config (RTMP/SRT, auth hook, fMP4 HLS)
+├── origin/                     # Bun HLS origin (session-scoped paths + Redis lookup)
+│   ├── src/                    # config, handler, hls validation, mapping cache, server
+│   ├── test/                   # bun:test suites
+│   ├── Dockerfile
+│   └── package.json
+└── worker/                     # (planned) FFmpeg transcoder worker (Phase 2)
 ```
 
 ---
@@ -254,28 +304,60 @@ make prod       # rebuilds both prod images
 ```bash
 cd client && bun install && bun run dev
 cd server && bun install && bun run dev
+cd origin && bun install && bun run dev
 ```
 
-You will need Postgres/Redis running and `DATABASE_URL` / `REDIS_URL` exported.
+You will need Postgres/Redis running and `DATABASE_URL` / `REDIS_URL` (plus the
+media/origin variables in their `.env.example` files) exported. MediaMTX can
+run from the pinned image:
+
+```bash
+docker run --rm --network host \
+  -e MTX_AUTHHTTPADDRESS="http://127.0.0.1:8000/internal/mediamtx/auth?secret=<secret>" \
+  -v "$PWD/media/mediamtx.yml:/mediamtx.yml:ro" \
+  bluenviron/mediamtx:1.23.0
+```
 
 ---
 
 ## API
 
-The backend is an Elysia app on Bun.
+The backend is an Elysia app on Bun. Validation uses Zod; errors use a
+consistent JSON shape.
 
-| Method | Path | Response |
+| Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/` | `Hello Elysia` |
-| `GET` | `/health` | `{"status":"ok"}` |
+| `GET` | `/health` | Liveness (`{"status":"ok"}`, no DB dependency) |
+| `GET` | `/ready` | Readiness (checks Postgres) |
+| `POST` | `/api/streams` | Create/update the bootstrap channel's stream; returns `streamId`, `channelId`, `title`, `watchPath`, `createdAt` |
+| `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), active session, renditions |
+| `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or `{"status":"live","url":".../<sessionId>/index.m3u8","expiresAt":null}` |
+| `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (publish key validation, private-IP rules) |
 
-The server reads `PORT` (default `8000`) and `HOST` (default `0.0.0.0`).
+The stream API is keyed to the seeded bootstrap channel for now; there is no
+auth or channel/stream CRUD yet. Stream keys are created/rotated with the seed
+script (see below), which prints the raw key once and the RTMP/SRT URLs:
 
-Example:
+```bash
+cd server && bun run db:seed -- --rotate
+# stream key (shown once): sk_live_...
+# RTMP: rtmp://localhost:1935/live/sk_live_...
+# SRT:  srt://localhost:8890?streamid=publish:live/sk_live_...
+```
+
+Example request flow:
 
 ```bash
 curl http://localhost:8000/health
+curl -X POST http://localhost:8000/api/streams \
+  -H 'content-type: application/json' -d '{"title":"My stream"}'
+curl http://localhost:8000/api/streams/<STREAM_ID>/playback
 ```
+
+The server reads `PORT` (default `8000`), `HOST` (default `0.0.0.0`), and the
+env vars shown in `server/.env.example`. Publish validation enforces one active
+session per channel, rejects bad/revoked keys with 401, returns 409 for a
+duplicate publisher, and binds `hls:session:<sessionId>` in Redis with a TTL.
 
 ---
 
@@ -291,8 +373,22 @@ docker compose --profile dev exec postgres \
   sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
-There is no schema or migration tool yet. Add one before modelling users,
-media, and playback state.
+Schema lives in `server/src/db/schema.ts`, with Drizzle-generated SQL under
+`server/migrations/`. Migrations are a deploy step, not run on app startup:
+
+```bash
+cd server
+export DATABASE_URL=postgresql://elyia_user:<password>@localhost:5432/elyia
+bun run db:migrate
+bun run db:seed            # idempotent bootstrap channel + key
+bun run db:seed -- --rotate  # rotate key and print the new key once
+```
+
+Tables so far: `channels`, `stream_keys` (SHA-256 hashes, no raw keys),
+`streams`, `stream_sessions` (status, ingest/media node, error, timestamps),
+plus `webhook_events`/`outbox`/`recordings` for later phases. Session status
+moves `ingesting -> live` and `live -> offline|errored` via the per-node
+reconciler; the Redis mapping is removed when a session finalizes.
 
 ### Redis
 
@@ -335,17 +431,34 @@ Production images are separate and only contain what they need
 
 ## Troubleshooting
 
-### `address already in use` on port 3000, 3001, 8000, or 8001
+### `address already in use` on an app or ingest port
 
 Another server is already running. Find and stop it:
 
 ```bash
-ss -ltnp | grep -E ':3000|:3001|:8000|:8001'
+ss -ltnup | grep -E ':3000|:3001|:8000|:8001|:1935|:1936|:8080|:8081'
 ```
 
 Or change the host ports in `.env` (`DEV_FRONTEND_PORT`, `DEV_BACKEND_PORT`,
-`PROD_FRONTEND_PORT`, `PROD_BACKEND_PORT`) and restart. If you change
-`PROD_BACKEND_PORT`, also update `PROD_NEXT_PUBLIC_API_URL` and rebuild prod.
+`DEV_ORIGIN_PORT`, `DEV_MEDIA_RTMP_PORT`, `DEV_MEDIA_SRT_PORT`, and the `PROD_*`
+equivalents) and restart. If you change `PROD_BACKEND_PORT`, also update
+`PROD_NEXT_PUBLIC_API_URL` and rebuild prod. If you change an ingest or origin
+port, update the matching `PUBLIC_*`/`PROD_PUBLIC_*` URLs as well.
+
+### Live status stays `offline` or playback returns 404
+
+- Check MediaMTX logs: `docker compose --profile dev logs media-dev`.
+- Check the backend logs for auth-hook/reconciler errors:
+  `docker compose --profile dev logs backend-dev`.
+- The reconciler only polls the `MEDIA_NODE_ID` matching the backend service;
+  if you run the backend outside Compose, set `MEDIA_NODE_ID=media-dev` and
+  `MEDIA_API_URL=http://localhost:9997` (or the container name).
+- MediaMTX's first HLS playlist appears a couple of seconds after publish; the
+  session flips to `live` when the path is available, so a very early origin
+  request can briefly return 404.
+- The HLS volume is shared between `media-*` and `origin-*`. Switching profiles
+  or recreating only one of them can leave an old/orphaned path; restart both
+  together after `make clean` if needed.
 
 ### Permission errors in `node_modules` or `.next`
 
@@ -399,24 +512,27 @@ version:
 - **Next.js (`client/`)** — web app and player (`hls.js`, native HLS on Safari).
 - **Elysia (`server/`)** — control plane: stream creation, keys, lifecycle,
   playback info. Never in the video path.
-- **MediaMTX** — ingest from OBS over RTMP/SRT, hooks on publish/unpublish.
-- **FFmpeg worker** — one supervised encoder per live session, reads the
-  stream over RTSP/SRT and writes an HLS ladder (fMP4, 2s segments) to local
-  disk.
-- **Origin + CDN** — nginx/Caddy co-located with the worker serves the HLS
-  files from that local disk; a CDN sits in front in production. Segments
-  never go through the API.
+- **MediaMTX (`media/`)** — ingest from OBS over RTMP/SRT, built-in fMP4 HLS
+  passthrough in Phase 1, auth HTTP hook, internal API/metrics.
+- **Origin (`origin/`)** — Bun service resolving `/hls/<sessionId>/...`
+  through Redis and serving the shared HLS volume with CORS/range/cache rules.
+  CDN in front in production. Segments never go through the API; the stream
+  key never appears in playback URLs.
+- **FFmpeg worker (Phase 2)** — one supervised encoder per live session, reads
+  the stream over RTSP/SRT and writes the HLS ladder (fMP4, 2s segments) to
+  local disk on the same node as its origin.
 - **Postgres** — durable state (channels, streams, sessions, keys, webhooks,
   outbox).
 - **Redis** — live state, transcode job stream with leases, presence, pub/sub.
 
 Two rules drive the design:
 
-1. **Keep existing media independent of the control plane.** If the API,
-   Postgres, or Redis is down, active playback and FFmpeg workers keep
-   running; new publishes/reconnects and new transcode jobs wait for the
-   control plane. Stream lifecycle is repaired by hooks + leases + a
-   reconciler.
+1. **Keep existing media independent of the control plane.** If the API or
+   Postgres is down, active playback and media processes keep running; if
+   Redis drops briefly, the origin falls back to a bounded local mapping cache.
+   New publishes/reconnects and new transcode jobs wait for the control plane.
+   Phase 1 repairs lifecycle `ingesting -> live -> offline` through the
+   reconciler + Redis lease; Phase 2 adds signed hooks/outbox.
 2. **Separate services by failure domain and scaling axis.** API is stateless,
    workers are CPU/GPU-bound, MediaMTX is network-bound, origin is
    disk/egress-bound. Worker and origin scale together as a media node because
@@ -443,8 +559,10 @@ One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
 every push, pull request, and manual dispatch:
 
 - **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
-- **Server** — install, `bun run typecheck`, start the API and check `/health`
-- **Docker** — build both `production` images (no push)
+- **Server** — install, `bun run typecheck`, `bun test`, start the API with
+  smoke-test env and check `/health`
+- **Origin** — install, `bun run typecheck`, `bun test`
+- **Docker** — build all three `production` images (no push)
 
 There is no registry push or deploy step yet; the Docker job only proves the
 Dockerfiles still build.
@@ -453,7 +571,8 @@ Run the same checks before pushing:
 
 ```bash
 cd client && bun run lint && bun run typecheck && bun run build
-cd server && bun run typecheck
+cd server && bun run typecheck && bun test
+cd origin && bun run typecheck && bun test
 ```
 
 ---
@@ -463,34 +582,43 @@ cd server && bun run typecheck
 **Done**
 
 - [x] Next.js + Tailwind frontend scaffold
-- [x] Elysia API scaffold with `/health`
+- [x] Elysia API scaffold with `/health`, `/ready`, Zod validation
 - [x] Docker Compose dev stack with hot reload and healthchecks
 - [x] Production profile with hardened standalone images
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
-- [x] Postgres and Redis containers with persistence
-- [x] GitHub Actions CI for lint, typecheck, build, and Docker image builds
+- [x] Postgres schema/migrations: channels, stream keys, streams, sessions
+- [x] Seeded/persisted bootstrap channel stream key + RTMP/SRT ingest URLs (SHA-256 at rest, rotate supported)
+- [x] `POST /api/streams`, `GET /api/streams/:id`, playback info, and MediaMTX auth hook
+- [x] Redis session mapping + per-node reconciler (`ingesting -> live -> offline|errored`) with compare-and-expire lease
+- [x] MediaMTX 1.23 in Compose (RTMP/SRT, built-in fMP4 HLS passthrough, auth hook, internal API/metrics)
+- [x] Session-scoped HLS origin (Redis lookup, CORS, HEAD/range, cache headers, bounded outage cache)
+- [x] End-to-end RTMP and SRT verification in dev and prod profiles
+- [x] GitHub Actions CI for lint, typecheck, tests, build, and Docker image builds
 - [x] Architecture, production, and live-pipeline design docs
 
-**Phase 1 — live source to browser**
+**Phase 1 — finish live source to browser**
 
-- [ ] MediaMTX in Compose (RTMP, SRT, built-in HLS passthrough, HTTP hooks, metrics)
-- [ ] Seeded/persisted channel stream key + ingest URLs (keys survive API restart)
-- [ ] `POST /api/streams`, playback info, and MediaMTX auth hook against Elysia
-- [ ] Next.js watch page with hls.js (ABR, retries, muted autoplay)
-- [ ] Signed hook shipper + live/offline status from publish/unpublish hooks
-- [ ] Test with OBS and synthetic FFmpeg publishers
+- [x] MediaMTX in Compose (RTMP, SRT, built-in HLS passthrough, auth hook, metrics)
+- [x] Seeded/persisted channel stream key + ingest URLs (keys survive API restart)
+- [x] Stream API + playback info + MediaMTX auth hook
+- [x] Live/offline status via reconciler (signed hook shipper deferred to Phase 2+)
+- [x] Synthetic FFmpeg RTMP/SRT publisher verification
+- [ ] Next.js `/watch/[id]` page with hls.js (ABR, retries, muted autoplay, stats overlay)
+- [ ] OBS acceptance pass (valid/invalid key, disconnect/reconnect)
 
 **Phase 2 — transcode ladder and ABR**
 
 - [ ] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
 - [ ] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
-- [ ] Origin server (nginx/Caddy) co-located with worker, CORS and cache headers
+- [ ] Signed ingest hook shipper + webhook dedupe/outbox (distroless MediaMTX hook replacement)
+- [ ] Caddy/nginx origin option alongside/replacing the Bun origin for TLS/CDN features
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
 
 **Phase 3 — lifecycle and persistence**
 
-- [ ] Postgres schema and migrations (channels, streams, sessions, keys, webhook events, outbox)
-- [ ] Stream state machine with idempotent hooks, leases, reconciler
+- [x] Postgres schema and migrations (channels, streams, sessions, keys; later-phase tables scaffolded)
+- [x] Phase 1 session state machine with reconciler and idempotent transitions
+- [ ] Signed hooks + outbox dispatcher, reconnect grace window
 - [ ] Viewer status/counts via Redis (no DB writes per viewer)
 
 **Phase 4 — interactivity and low latency**
@@ -519,16 +647,24 @@ host ports from dev:
 make prod
 # frontend: http://localhost:3001
 # API:      http://localhost:8001
+# origin:   http://localhost:8081
+# RTMP/SRT: rtmp://localhost:1936, srt://localhost:8891
 ```
 
 Before exposing it publicly:
 
-- Add CORS (or proxy the API behind the same origin).
-- Set `PROD_NEXT_PUBLIC_API_URL` to the public HTTPS URL and rebuild.
-- Remove host port mappings for Postgres and Redis.
-- Add a reverse proxy with TLS (Caddy, Traefik, or nginx).
-- Use real secrets and Docker secrets instead of plain env vars.
-- Separate dev and prod databases/volumes.
+- Set `PROD_NEXT_PUBLIC_API_URL`, `PROD_PUBLIC_INGEST_*`, and
+  `PROD_PUBLIC_HLS_BASE_URL` to the public HTTPS/RTMP/SRT URLs and rebuild the
+  frontend.
+- Put a reverse proxy with TLS in front of the API and origin; do not expose
+  Postgres, Redis, MediaMTX's internal RTSP/API/metrics/HLS ports, or the raw
+  origin unless the CDN needs it.
+- Use real secrets (all three: Postgres, Redis, Media hook) and Docker secrets
+  instead of plain env vars.
+- Remove host port mappings for Postgres and Redis; separate dev and prod
+  databases/volumes.
+- Sweep old HLS files on the media/origin node (Phase 1 leaves ended-session
+  files on disk) and enforce disk watermarks before multi-tenant use.
 - Add backups, monitoring, and centralized log collection.
 
 See the code comments in `docker-compose.yml` and the Dockerfiles for the

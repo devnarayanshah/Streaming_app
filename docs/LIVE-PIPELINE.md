@@ -10,21 +10,25 @@ Stack roles:
 - **Next.js (`client/`)** — the web app and the video player (`hls.js`).
 - **Elysia (`server/`)** — control-plane API: streams, stream keys, lifecycle,
   playback info. Not in the media path.
-- **MediaMTX (`media/`, new)** — ingest server: accepts RTMP/SRT, terminates
-  the publisher connection, exposes hooks and metrics.
-- **FFmpeg worker (`worker/`, new)** — transcodes each live session into an
+- **MediaMTX (`media/`)** — ingest server: accepts RTMP/SRT, terminates the
+  publisher connection, calls the API auth hook, writes built-in fMP4 HLS in
+  Phase 1, and exposes the internal API/metrics used by the reconciler.
+- **FFmpeg worker (`worker/`, Phase 2)** — transcodes each live session into an
   HLS ladder. Co-located with the origin on the same node/disk.
-- **Origin (`origin/`, new)** — nginx/Caddy serving HLS files. CDN in front
-  in production.
+- **Origin (`origin/`)** — Bun service in Phase 1: resolves
+  `/hls/<sessionId>/...` through Redis and serves files from the shared HLS
+  volume with CORS, HEAD/range, and cache headers. nginx/Caddy can replace or
+  front it later. CDN in front in production.
 
 **Phase split:** Phase 1 uses MediaMTX's built-in HLS output as a
 source-quality passthrough (H.264/AAC from OBS, no transcode). Phase 2 adds the
 worker ladder and switches playback to the worker-generated manifests. Do not
 run both HLS outputs on the same path; give them separate session paths during
 the transition. **Never expose MediaMTX's HLS URL directly if its path contains
-the stream key** — viewers would see the ingest credential. Put a proxy/origin
-in front with a public session path that rewrites to MediaMTX internally (or
-hide the key another way) even in Phase 1.
+the stream key** — viewers would see the ingest credential. Phase 1 already
+puts the `origin/` service in front: viewers request
+`/hls/<sessionId>/index.m3u8`, the origin looks up the internal
+`live/<key>` path in Redis, and the key never leaves the private network.
 
 ## Protocols
 
@@ -36,9 +40,10 @@ hide the key another way) even in Phase 1.
 | Worker → player | **HLS (fMP4/CMAF)** | Start here. Universal via `hls.js`; native on Safari/iOS. |
 | Low-latency later | **LL-HLS**, maybe **WebRTC** | LL-HLS first (2–5s). WebRTC only if sub-second interactivity is a requirement. FFmpeg's HLS muxer does not emit spec-compliant LL-HLS; that phase needs a packager/remux path (MediaMTX/OvenMediaEngine or a dedicated packager). |
 
-Worker reads from MediaMTX also hit the auth hook (`action=read`). Allow reads
-only from the private worker network or with an internal credential; never
-open unauthenticated reads to the public.
+Worker reads from MediaMTX also hit the auth hook (`action=read`). The Phase 1
+auth hook allows reads, API, and metrics only from private IP ranges and denies
+playback/pprof/UI; keep MediaMTX's RTSP/API/metrics ports off the public
+network and never open unauthenticated reads to the public.
 
 ## Codecs and output settings
 
@@ -169,9 +174,18 @@ Notes:
 
 ## HLS output rules
 
-- Session directory is unique per `stream_session`, e.g.
-  `/hls/<session_id>/master.m3u8`. Never reuse paths across sessions; it makes
-  CDN caching and cleanup safe.
+- **Phase 1 (MediaMTX built-in passthrough):** MediaMTX writes under
+  `/hls/live/<stream_key>/` with `index.m3u8` as the entry playlist plus
+  variant/audio playlists and hash-prefixed fMP4 init/segment files. The origin
+  is the only public surface and maps `/hls/<session_id>/<file>` to that
+  directory. On end, the Redis mapping is deleted so the session returns 404,
+  even though MediaMTX leaves root-owned files behind on the volume until a
+  sweeper removes them. New sessions use a new session ID; MediaMTX overwrites
+  playlists and writes new hash-prefixed init files, so old files cannot corrupt
+  a new stream.
+- **Phase 2 (worker output):** session directory is unique per
+  `stream_session`, e.g. `/hls/<session_id>/master.m3u8`. Never reuse paths
+  across sessions; it makes CDN caching and cleanup safe.
 - **Attempt directory per FFmpeg run:** FFmpeg is not resumed; a restart is a
   new encoding run. Write to `/hls/<session_id>/<attempt>/<variant>/...` and
   atomically swap the session master to the new attempt's variant playlists.
@@ -198,26 +212,39 @@ Notes:
 
 ## Origin and CDN
 
-Origin (nginx/Caddy) rules:
+Implemented Phase 1 origin (`origin/`) behavior:
 
-- `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`; `video/mp4` (or
-  `video/iso.segment`) for `.m4s`/`.mp4`.
-- Only `GET`, `HEAD`, `OPTIONS`; no autoindex, no directory listing, no access
-  to dotfiles; serve only the `/hls` root.
-- CORS: allow the Next.js origin(s), `GET`/`HEAD`/`OPTIONS`, `Range` header.
-  In dev, `http://localhost:3000` (or `3001` for prod profile). If signed
-  cookies are used for playback later, add `Access-Control-Allow-Credentials`
-  and avoid wildcard origins.
-- Caching: playlists short (`Cache-Control: no-cache` or `max-age=1`); master
-  playlist `no-cache`; segments immutable (`public, max-age=31536000, immutable`)
-  because paths are session/attempt-scoped.
+- Resolve `/hls/<sessionId>/<file>` from Redis (`hls:session:<sessionId>`).
+  Validate the session ID is a UUID and the requested file is a safe relative
+  path (no traversal, no dotfiles); return 404 for unknown/ended sessions and
+  bad paths.
+- `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`; `video/mp4` for
+  `.m4s`/`.mp4`; `video/iso.segment` is acceptable for segment files.
+- Only `GET`, `HEAD`, `OPTIONS`; no autoindex, no directory listing; serve
+  only the `/hls` root.
+- CORS: allow configured origins (`CORS_ORIGINS`; `http://localhost:3000` in
+  dev, `http://localhost:3001` in prod), `GET`/`HEAD`/`OPTIONS`, and the
+  `Range` header. Reject/omit CORS for unknown origins and avoid wildcard
+  origins if signed cookies are added later.
+- Ranges: single byte range (`206` with `Content-Range`, `Accept-Ranges`),
+  which players use for init/segment requests.
+- Caching: Phase 1 sends `no-store` for playlists/errors and
+  `public, max-age=300` for segments because MediaMTX's paths/playlists are
+  reused across sessions. Phase 2 worker output is session/attempt-scoped and
+  can move to `public, max-age=31536000, immutable`.
+- Redis outage resilience: the origin checks Redis on every request while it
+  is healthy, but if Redis is unreachable it keeps serving a previously valid
+  mapping from a bounded in-memory cache (default stale window 5 minutes).
+  Ended sessions still stop immediately once Redis is reachable, and sessions
+  never seen before still fail with 503.
 - In production, origin is not public: CDN pulls from it, with signed
   cookies/URLs for private streams. Prefer signed cookies (or configure the CDN
   to exclude a query token from the cache key) so segments stay cacheable and
-  the token does not leak into logs. Keep the origin vendor-neutral.
-- Origin and worker must share the same node/local disk. If the origin is on a
-  different host, do not paper over it with NFS for the hot path; either
-  co-locate them or push segments to an object store/CDN upload path.
+  the token does not leak into logs. Keep the origin vendor-neutral so it can
+  be replaced/fronted by nginx or Caddy when TLS/edge features need it.
+- Origin and media process must share the same node/local disk. If the origin
+  is on a different host, do not paper over it with NFS for the hot path;
+  either co-locate them or push segments to an object store/CDN upload path.
 
 ## Player (Next.js)
 
@@ -279,21 +306,33 @@ OBS settings:
 - Encoder: x264 or NVENC, profile high
 - Audio: AAC, 48 kHz, stereo, 128–160 kbps
 
-SRT later: `srt://localhost:8890?streamid=live/<STREAM_KEY>`.
+SRT later: `srt://localhost:8890?streamid=publish:live/<STREAM_KEY>`.
 
-Check the output:
+Get the session-scoped playback URL from the API (never use the raw MediaMTX
+path with the stream key):
 
 ```bash
-# master playlist exists and lists the renditions
-curl -i http://localhost:8080/hls/<SESSION_ID>/master.m3u8
-
-# variants and segments are decodable
-ffprobe -v error -show_streams http://localhost:8080/hls/<SESSION_ID>/0/index.m3u8
-ffprobe -v error -show_format http://localhost:8080/hls/<SESSION_ID>/master.m3u8
+curl http://localhost:8000/api/streams/<STREAM_ID>/playback
+# {"status":"live","url":"http://localhost:8080/hls/<SESSION_ID>/index.m3u8","expiresAt":null}
 ```
 
-For Phase 1, note that MediaMTX serves its built-in HLS passthrough; for
-Phase 2 the path above is the worker output.
+Check the Phase 1 output (MediaMTX built-in passthrough):
+
+```bash
+# entry playlist exists and lists variant/audio playlists
+curl -i http://localhost:8080/hls/<SESSION_ID>/index.m3u8
+
+# variant playlists and segments are reachable and decodable
+curl -sS http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
+curl -sS http://localhost:8080/hls/<SESSION_ID>/audio2_stream.m3u8
+ffprobe -v error -show_streams \
+  http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
+```
+
+Playlist/variant names come from `index.m3u8` and vary by source (e.g.
+`video1_stream.m3u8`, `audio2_stream.m3u8`), so read them rather than assuming
+fixed names. In Phase 2 the entry playlist is the worker-generated
+`master.m3u8` with explicit renditions/ABR.
 
 Test at least: 30fps and 60fps sources, 720p and 1080p, no audio, mono audio,
 portrait video, encoder reconnect, and a long (2h+) run.
@@ -302,11 +341,13 @@ portrait video, encoder reconnect, and a long (2h+) run.
 
 ### Ingest
 
-- [ ] Second publisher with the same key is rejected or takes over cleanly
-      (pick one; never two sources on one path).
+- [x] Second publisher with the same key is rejected or takes over cleanly
+      (Phase 1 rejects with `409 publish_conflict`; never two active sessions
+      per channel).
 - [ ] Encoder reconnect within the grace window keeps the same session.
-- [ ] Invalid/revoked key rejected at the auth hook; rotation kills the active
-      session.
+- [ ] Invalid/revoked key rejected at the auth hook (wrong/unknown key
+      returns 401; rotation currently updates the key hash and does not kill an
+      already-running session yet).
 - [ ] No audio / mono / 5.1 / multiple audio tracks handled; audio-only or
       video-only source rejected with a clear error.
 - [ ] VFR, interlaced, rotated, odd dimensions, 10-bit/HDR either normalized or
@@ -315,8 +356,8 @@ portrait video, encoder reconnect, and a long (2h+) run.
 - [ ] SRT loss/jitter behaves better than RTMP on a bad network.
 - [ ] Worker read from MediaMTX (`action=read`) is authorized internally; public
       reads are not.
-- [ ] API restart does not lose stream keys (Phase 1 in-memory keys are
-      dev-only).
+- [x] API restart does not lose stream keys (hashed keys persisted in
+      Postgres; rotate via `bun run db:seed -- --rotate`).
 - [ ] RTMPS/SRT port exposure and TLS/passphrase tested from outside the LAN.
 
 ### Transcode and packaging
@@ -358,10 +399,15 @@ portrait video, encoder reconnect, and a long (2h+) run.
 - Live source plays in Chrome, Firefox, and Safari on a good connection:
   first frame within ~4s; glass-to-glass latency roughly ~6–12s (MediaMTX
   built-in HLS; tune its segment duration).
-- Public playback URL does not expose the ingest stream key.
-- Encoder disconnect/reconnect recovers without restarting the server.
+- Public playback URL does not expose the ingest stream key
+  (`/hls/<sessionId>/index.m3u8`; key only in Redis/internal path).
+- Encoder disconnect/reconnect recovers without restarting the server
+  (Phase 1 creates a new session after the old one finalizes; no grace window
+  yet).
 - No leftover FFmpeg/worker processes after a stream ends (Phase 2+).
 - API restart keeps stream keys valid.
+- Origin keeps serving active sessions through a brief Redis outage using its
+  bounded mapping cache, and returns 404 after the session mapping is deleted.
 
 **Phase 2**
 

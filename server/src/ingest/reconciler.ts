@@ -1,0 +1,218 @@
+import { randomUUID } from "node:crypto";
+import type { StreamSessionStatus } from "../db/schema";
+import type { Db } from "../db/client";
+import type { ReconcilerLock } from "../media/lock";
+import type { MediaApi } from "../media/client";
+import type { MediaStore } from "../media/store";
+import {
+  finalizeSession,
+  listActiveSessions,
+  markSessionLive,
+} from "../streams/service";
+import { isValidMediaPath } from "./auth";
+
+const INGEST_STARTUP_GRACE_MS = 20_000;
+
+export type ReconciliationInput = {
+  status: StreamSessionStatus;
+  startedAt: Date;
+  hasMediaBinding: boolean;
+  mediaPathReady: boolean;
+  now: Date;
+};
+
+export type ReconciliationPlan =
+  | { action: "none" }
+  | { action: "mark_live" }
+  | { action: "finalize"; status: "offline" | "errored"; error: string | null };
+
+export function planSessionReconciliation(input: ReconciliationInput): ReconciliationPlan {
+  if (input.status === "offline" || input.status === "errored") {
+    return { action: "none" };
+  }
+
+  const ageMs = input.now.getTime() - input.startedAt.getTime();
+  const stillStarting = ageMs < INGEST_STARTUP_GRACE_MS;
+
+  if (!input.hasMediaBinding) {
+    if (input.status === "ingesting" && stillStarting) {
+      return { action: "none" };
+    }
+    if (input.status === "ending") {
+      return { action: "finalize", status: "offline", error: null };
+    }
+    return { action: "finalize", status: "errored", error: "media_binding_missing" };
+  }
+
+  if (input.status === "ingesting" || input.status === "transcoding") {
+    if (input.mediaPathReady) {
+      return input.status === "ingesting" ? { action: "mark_live" } : { action: "none" };
+    }
+    if (stillStarting) {
+      return { action: "none" };
+    }
+    return { action: "finalize", status: "errored", error: "ingest_not_ready" };
+  }
+
+  if (input.status === "live" || input.status === "degraded") {
+    if (input.mediaPathReady) {
+      return { action: "none" };
+    }
+    return { action: "finalize", status: "offline", error: null };
+  }
+
+  if (input.status === "ending") {
+    return { action: "finalize", status: "offline", error: null };
+  }
+
+  return { action: "none" };
+}
+
+export type ReconcileDeps = {
+  db: Db;
+  nodeId: string;
+  mediaStore: MediaStore;
+  mediaApi: MediaApi;
+  now?: () => Date;
+  log?: (message: string, meta?: Record<string, unknown>) => void;
+};
+
+export type ReconcileSummary = {
+  checked: number;
+  markedLive: number;
+  finalized: number;
+};
+
+export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSummary> {
+  const summary: ReconcileSummary = { checked: 0, markedLive: 0, finalized: 0 };
+  const sessions = await listActiveSessions(deps.db, deps.nodeId);
+  if (sessions.length === 0) {
+    return summary;
+  }
+
+  // If MediaMTX is unreachable, let the error bubble up and leave sessions
+  // untouched. Marking streams offline during a control-plane blip would be
+  // worse than waiting one more cycle.
+  const paths = await deps.mediaApi.listPaths();
+  const pathReady = new Map(paths.map((path) => [path.name, path.ready]));
+  const now = deps.now?.() ?? new Date();
+
+  for (const session of sessions) {
+    summary.checked += 1;
+    const mediaPath = await deps.mediaStore.getSessionMediaPath(session.id);
+    const validBinding = mediaPath !== null && isValidMediaPath(mediaPath);
+    const plan = planSessionReconciliation({
+      status: session.status,
+      startedAt: session.startedAt,
+      hasMediaBinding: validBinding,
+      mediaPathReady: validBinding ? pathReady.get(mediaPath) === true : false,
+      now,
+    });
+
+    if (plan.action === "mark_live") {
+      if (await markSessionLive(deps.db, session.id)) {
+        summary.markedLive += 1;
+      }
+      continue;
+    }
+
+    if (plan.action === "finalize") {
+      if (await finalizeSession(deps.db, session.id, plan.status, plan.error)) {
+        summary.finalized += 1;
+        try {
+          await deps.mediaStore.deleteSessionMediaPath(session.id);
+        } catch (error) {
+          deps.log?.("failed to delete media binding", {
+            sessionId: session.id,
+            name: error instanceof Error ? error.name : "unknown",
+          });
+        }
+      }
+    }
+  }
+
+  return summary;
+}
+
+export type ReconcilerHandle = {
+  stop: () => Promise<void>;
+};
+
+export function startReconciler({
+  db,
+  nodeId,
+  mediaStore,
+  mediaApi,
+  lock,
+  intervalMs,
+  now,
+  log = () => {},
+}: {
+  db: Db;
+  nodeId: string;
+  mediaStore: MediaStore;
+  mediaApi: MediaApi;
+  lock: ReconcilerLock;
+  intervalMs: number;
+  now?: () => Date;
+  log?: (message: string, meta?: Record<string, unknown>) => void;
+}): ReconcilerHandle {
+  const owner = randomUUID();
+  const lockTtlMs = Math.max(intervalMs * 3, 5000);
+  let stopped = false;
+  let holdingLock = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight: Promise<void> | null = null;
+
+  const tick = async () => {
+    try {
+      if (!holdingLock) {
+        holdingLock = await lock.acquire(owner, lockTtlMs);
+      } else {
+        holdingLock = await lock.refresh(owner, lockTtlMs);
+      }
+      if (!holdingLock) {
+        return;
+      }
+
+      try {
+        const summary = await reconcileOnce({ db, nodeId, mediaStore, mediaApi, now });
+        if (summary.markedLive > 0 || summary.finalized > 0) {
+          log("reconciled stream sessions", { ...summary });
+        }
+      } catch (error) {
+        log("reconcile failed", { name: error instanceof Error ? error.name : "unknown" });
+      }
+    } catch (error) {
+      holdingLock = false;
+      log("reconciler lock failed", { name: error instanceof Error ? error.name : "unknown" });
+    } finally {
+      if (!stopped) {
+        timer = setTimeout(() => {
+          inFlight = tick();
+        }, intervalMs);
+      }
+    }
+  };
+
+  // Start after one interval so Redis has a moment to connect on startup;
+  // ioredis rejects commands while it is still connecting.
+  timer = setTimeout(() => {
+    inFlight = tick();
+  }, intervalMs);
+
+  return {
+    async stop() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      await inFlight?.catch(() => {});
+      if (holdingLock) {
+        await lock.release(owner).catch(() => {});
+        holdingLock = false;
+      }
+    },
+  };
+}

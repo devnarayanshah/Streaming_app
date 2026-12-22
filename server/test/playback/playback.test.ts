@@ -7,7 +7,7 @@ const sessionId = "33333333-3333-4333-8333-333333333333";
 describe("playback", () => {
   test("builds a session-scoped master playlist URL", () => {
     expect(buildPlaybackUrl(base, sessionId)).toBe(
-      `${base}/${sessionId}/master.m3u8`,
+      `${base}/${sessionId}/index.m3u8`,
     );
   });
 
@@ -27,7 +27,7 @@ describe("playback", () => {
   test("returns a live URL for live and degraded sessions", () => {
     const expected: PlaybackInfo = {
       status: "live",
-      url: `${base}/${sessionId}/master.m3u8`,
+      url: `${base}/${sessionId}/index.m3u8`,
       expiresAt: null,
     };
     expect(resolvePlayback(base, { id: sessionId, status: "live" })).toEqual(expected);

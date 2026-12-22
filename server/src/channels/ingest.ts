@@ -3,6 +3,7 @@ export type IngestUrls = {
   srt: string;
 };
 
+// MediaMTX SRT requires an action prefix in the stream ID: publish:<path>.
 export function buildIngestUrls(
   publicIngest: { rtmp: string; srt: string },
   streamKey: string,
@@ -10,6 +11,6 @@ export function buildIngestUrls(
   const path = `live/${encodeURIComponent(streamKey)}`;
   return {
     rtmp: `${publicIngest.rtmp}/${path}`,
-    srt: `${publicIngest.srt}?streamid=${path}`,
+    srt: `${publicIngest.srt}?streamid=publish:${path}`,
   };
 }

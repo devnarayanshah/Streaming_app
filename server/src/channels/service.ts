@@ -14,6 +14,15 @@ export async function getBootstrapChannel(db: Db) {
   return channel ?? null;
 }
 
+export async function findActiveStreamKeyByHash(db: Db, keyHash: string) {
+  const [key] = await db
+    .select({ keyId: streamKeys.id, channelId: streamKeys.channelId })
+    .from(streamKeys)
+    .where(and(eq(streamKeys.keyHash, keyHash), isNull(streamKeys.revokedAt)))
+    .limit(1);
+  return key ?? null;
+}
+
 export async function hasActiveStreamKey(db: Db, channelId: string): Promise<boolean> {
   const [key] = await db
     .select({ id: streamKeys.id })

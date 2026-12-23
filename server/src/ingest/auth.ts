@@ -48,7 +48,8 @@ export type PublishDeps = {
   startSession: (
     channelId: string,
   ) => Promise<
-    { ok: true; sessionId: string } | { ok: false; reason: "duplicate" | "channel_missing" }
+    | { ok: true; sessionId: string; resumed?: boolean }
+    | { ok: false; reason: "duplicate" | "channel_missing" }
   >;
   bindMediaPath: (sessionId: string, mediaPath: string) => Promise<void>;
   abortSession: (sessionId: string, error: string) => Promise<void>;
@@ -84,7 +85,12 @@ export async function authorizePublish(
   try {
     await deps.bindMediaPath(started.sessionId, auth.path);
   } catch {
-    await deps.abortSession(started.sessionId, "media_store_unavailable").catch(() => {});
+    // A brand-new session has no usable binding and must not stay active. A
+    // resumed ending session is left to expire/finalize naturally if Redis is
+    // unavailable rather than being marked errored mid-reconnect.
+    if (!started.resumed) {
+      await deps.abortSession(started.sessionId, "media_store_unavailable").catch(() => {});
+    }
     return {
       ok: false,
       status: 503,

@@ -7,23 +7,28 @@ import type { MediaStore } from "../media/store";
 import {
   finalizeSession,
   listActiveSessions,
+  markSessionEnding,
   markSessionLive,
 } from "../streams/service";
 import { isValidMediaPath } from "./auth";
 
 const INGEST_STARTUP_GRACE_MS = 20_000;
+export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
 
 export type ReconciliationInput = {
   status: StreamSessionStatus;
   startedAt: Date;
+  endingAt: Date | null;
   hasMediaBinding: boolean;
   mediaPathReady: boolean;
   now: Date;
+  reconnectGraceMs?: number;
 };
 
 export type ReconciliationPlan =
   | { action: "none" }
   | { action: "mark_live" }
+  | { action: "mark_ending" }
   | { action: "finalize"; status: "offline" | "errored"; error: string | null };
 
 export function planSessionReconciliation(input: ReconciliationInput): ReconciliationPlan {
@@ -33,6 +38,7 @@ export function planSessionReconciliation(input: ReconciliationInput): Reconcili
 
   const ageMs = input.now.getTime() - input.startedAt.getTime();
   const stillStarting = ageMs < INGEST_STARTUP_GRACE_MS;
+  const reconnectGraceMs = input.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
 
   if (!input.hasMediaBinding) {
     if (input.status === "ingesting" && stillStarting) {
@@ -58,10 +64,20 @@ export function planSessionReconciliation(input: ReconciliationInput): Reconcili
     if (input.mediaPathReady) {
       return { action: "none" };
     }
-    return { action: "finalize", status: "offline", error: null };
+    return { action: "mark_ending" };
   }
 
   if (input.status === "ending") {
+    if (input.mediaPathReady) {
+      return { action: "mark_live" };
+    }
+    if (!input.endingAt) {
+      return { action: "finalize", status: "offline", error: null };
+    }
+    const graceRemaining = input.endingAt.getTime() + reconnectGraceMs - input.now.getTime();
+    if (graceRemaining > 0) {
+      return { action: "none" };
+    }
     return { action: "finalize", status: "offline", error: null };
   }
 
@@ -74,17 +90,24 @@ export type ReconcileDeps = {
   mediaStore: MediaStore;
   mediaApi: MediaApi;
   now?: () => Date;
+  reconnectGraceMs?: number;
   log?: (message: string, meta?: Record<string, unknown>) => void;
 };
 
 export type ReconcileSummary = {
   checked: number;
   markedLive: number;
+  markedEnding: number;
   finalized: number;
 };
 
 export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSummary> {
-  const summary: ReconcileSummary = { checked: 0, markedLive: 0, finalized: 0 };
+  const summary: ReconcileSummary = {
+    checked: 0,
+    markedLive: 0,
+    markedEnding: 0,
+    finalized: 0,
+  };
   const sessions = await listActiveSessions(deps.db, deps.nodeId);
   if (sessions.length === 0) {
     return summary;
@@ -104,20 +127,33 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     const plan = planSessionReconciliation({
       status: session.status,
       startedAt: session.startedAt,
+      endingAt: session.endingAt,
       hasMediaBinding: validBinding,
       mediaPathReady: validBinding ? pathReady.get(mediaPath) === true : false,
       now,
+      reconnectGraceMs: deps.reconnectGraceMs,
     });
 
     if (plan.action === "mark_live") {
-      if (await markSessionLive(deps.db, session.id)) {
+      if ((await markSessionLive(deps.db, session.id)).updated) {
         summary.markedLive += 1;
       }
       continue;
     }
 
+    if (plan.action === "mark_ending") {
+      if (await markSessionEnding(deps.db, session.id, now)) {
+        summary.markedEnding += 1;
+      }
+      continue;
+    }
+
     if (plan.action === "finalize") {
-      if (await finalizeSession(deps.db, session.id, plan.status, plan.error)) {
+      const expected =
+        session.status === "ending"
+          ? { status: session.status, endingAt: session.endingAt }
+          : { status: session.status };
+      if (await finalizeSession(deps.db, session.id, plan.status, plan.error, expected)) {
         summary.finalized += 1;
         try {
           await deps.mediaStore.deleteSessionMediaPath(session.id);
@@ -145,6 +181,7 @@ export function startReconciler({
   mediaApi,
   lock,
   intervalMs,
+  reconnectGraceMs,
   now,
   log = () => {},
 }: {
@@ -154,6 +191,7 @@ export function startReconciler({
   mediaApi: MediaApi;
   lock: ReconcilerLock;
   intervalMs: number;
+  reconnectGraceMs?: number;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
 }): ReconcilerHandle {
@@ -176,8 +214,15 @@ export function startReconciler({
       }
 
       try {
-        const summary = await reconcileOnce({ db, nodeId, mediaStore, mediaApi, now });
-        if (summary.markedLive > 0 || summary.finalized > 0) {
+        const summary = await reconcileOnce({
+          db,
+          nodeId,
+          mediaStore,
+          mediaApi,
+          now,
+          reconnectGraceMs,
+        });
+        if (summary.markedLive > 0 || summary.markedEnding > 0 || summary.finalized > 0) {
           log("reconciled stream sessions", { ...summary });
         }
       } catch (error) {

@@ -8,7 +8,8 @@
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "bun run src/scripts/migrate.ts",
-    "db:seed": "bun run src/scripts/seed.ts"
+    "db:seed": "bun run src/scripts/seed.ts",
+    "worker:fake": "bun run src/scripts/fake-worker.ts"
   },
   "dependencies": {
     "@elysiajs/cors": "^1.4.3",

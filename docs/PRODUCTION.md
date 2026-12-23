@@ -101,24 +101,60 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    denied.
 3. The API hashes the key, looks up an active channel key, rejects a second
    active session for the channel (`409`), and creates a `stream_sessions` row
-   in `ingesting`. It stores `hls:session:<sessionId> -> live/<key>` in Redis
-   with a TTL; if that write fails the session is finalized `errored` and the
-   publish gets `503`.
+   in `ingesting`. If the channel's active session is `ending` and still inside
+   `RECONNECT_GRACE_MS`, the API resumes that same session (refreshing
+   `ending_at`) instead of returning `409`. It stores
+   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL; if that write
+   fails a brand-new session is finalized `errored` and the publish gets `503`
+   (a resumed session is not aborted mid-reconnect).
 4. MediaMTX accepts the publish and writes built-in fMP4 HLS to the shared
    `/hls` volume. Because the pinned MediaMTX 1.23 image is distroless (no
    shell for `runOn*` hooks), each API node runs a reconciler scoped to its
    `MEDIA_NODE_ID` under a Redis compare-and-expire lease. It polls
-   `/v3/paths/list`, marks a ready session `live`, and finalizes it `offline`
-   (or `errored` if it was never ready within a 20s grace window). If MediaMTX
-   is unreachable, sessions wait for the next tick rather than flapping
-   offline.
-5. The origin service serves the session through a public session ID only;
+   `/v3/paths/list`, marks a ready session `live`, and in the same Postgres
+   transaction inserts a `transcode.start` outbox row (only on the first
+   `ingesting -> live`; resuming `ending -> live` does not enqueue another job).
+   A session whose path never becomes ready within the 20s startup grace is
+   finalized `errored`. If MediaMTX is unreachable, sessions wait for the next
+   tick rather than flapping offline.
+5. The outbox dispatcher claims pending rows with `FOR UPDATE SKIP LOCKED` and
+   publishes each job to the Redis Stream `stream:jobs` (`jobId`, `topic`,
+   `payload`, `enqueuedAt`) with safe error codes recorded on failed attempts.
+   The payload is `{"version":1,"sessionId","streamId","channelId","attempt",
+   "ingestNode"}` and never contains the stream key. Delivery is at-least-once;
+   the worker lease below makes duplicate delivery safe. The fake worker
+   (`bun run worker:fake`) consumes the stream group `workers`, acquires a
+   lease, heartbeats during simulated work, resolves the ingest binding from
+   Redis without logging it, releases the lease, and ACKs.
+6. The origin service serves the session through a public session ID only;
    `GET /api/streams/:id/playback` returns
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8` once `live`. The stream key
    never appears in a playback URL.
-6. On disconnect, MediaMTX removes the path. The reconciler marks the session
+7. On disconnect, MediaMTX removes the path. The reconciler moves a live or
+   degraded session to `ending`, sets `ending_at`, and keeps the Redis mapping
+   for the reconnect grace window. If the path returns in time it resumes
+   `ending -> live` with the same session/attempt; otherwise it finalizes
    `offline`, deletes the Redis mapping, and the origin returns `404` for that
-   session. Reconnects create a new session after the old one is finalized.
+   session. Reconnects after grace create a new session.
+
+**Worker lease contract (implemented in the API; real FFmpeg worker is Phase 2):**
+
+- Redis keys: `worker:lease:<sessionId>` (hash with `owner`, `attempt`,
+  `fence`; TTL `WORKER_LEASE_TTL_MS`) and `worker:fence:<sessionId>`
+  (monotonic counter). Lua scripts make acquire/renew/release atomic.
+- `POST /internal/workers/lease` with `{sessionId, attempt, workerId}`:
+  idempotent for the same worker/attempt, returns `{fence, ttlMs}`; rejects
+  missing/non-active sessions (`404 session_not_found`, `409
+  session_not_active`), attempt mismatch (`409 attempt_mismatch`), and another
+  owner (`409 lease_conflict`). A new owner increments the fencing counter.
+- `POST /internal/workers/heartbeat` with
+  `{sessionId, attempt, workerId, fence}` refreshes the TTL; stale tokens or
+  expired leases return `409 lease_lost`.
+- `POST /internal/workers/release` with the same token deletes the lease;
+  stale tokens return `409 lease_lost`.
+- All three routes require the `x-worker-secret` header matching
+  `WORKER_HOOK_SECRET` and reject public peer addresses. Errors and logs never
+  include the stream key or media path.
 
 **Phase 2+ target (worker + reliable events):**
 
@@ -129,9 +165,9 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    `ingesting`, and inserts an outbox row for the transcode job in the same
    transaction. An outbox dispatcher pushes the job to Redis Streams and
    retries if Redis is down.
-2. A worker claims the job with a lease/fencing token, runs `ffprobe` on the
-   source, then starts a supervised FFmpeg process reading the ingest node
-   over RTSP/SRT (private network). It writes the HLS ladder to local NVMe on
+2. A worker claims the job with the implemented lease/fencing API, runs
+   `ffprobe` on the source, then starts a supervised FFmpeg process reading the
+   ingest node over RTSP/SRT (private network). It writes the HLS ladder to local NVMe on
    its own node, using a per-attempt directory (`/hls/<session>/<attempt>/`),
    and serves it through the origin co-located on that same node (Caddy/nginx
    can replace or front the Bun origin when needed). It generates the master
@@ -393,6 +429,7 @@ create table stream_sessions (
   error         text,
   viewer_peak   integer,
   started_at    timestamptz not null default now(),
+  ending_at     timestamptz,            -- disconnect time; grace window origin
   ended_at      timestamptz
 );
 
@@ -487,17 +524,41 @@ POST /internal/mediamtx/auth?secret=<MEDIA_HOOK_SECRET>   // called by MediaMTX
   400:  invalid payload
   401:  invalid_stream_key         // malformed path, unknown/revoked key
   403:  forbidden                  // bad secret, public read/api/metrics, playback/pprof/ui
-  409:  publish_conflict           // channel already has an active session
-  503:  media_store_unavailable    // Redis binding failed; session errored
+  409:  publish_conflict           // active session outside reconnect grace
+  503:  media_store_unavailable    // Redis binding failed for a new session
+  // active `ending` sessions inside RECONNECT_GRACE_MS are resumed (200)
 
 POST /internal/hooks/ingest             // signed, timestamped, idempotent (eventId)
   body: { eventId, type: "ready"|"not_ready"|"unpublish", path, at, ... }
   202:  { "ok": true }             // eventId generated by our event shipper
 
-POST /internal/hooks/worker             // signed, session/lease scoped
-  body: { eventId, type: "heartbeat"|"status"|"attempt_failed", sessionId, ... }
+POST /internal/hooks/worker             // signed worker status/attempt events (Phase 2)
+  body: { eventId, type: "status"|"attempt_failed", sessionId, ... }
   202:  { "ok": true }
+
+POST /internal/workers/lease            // x-worker-secret + private peer
+  body: { sessionId, attempt, workerId }
+  200:  { "ok": true, "lease": { sessionId, attempt, workerId, fence, ttlMs } }
+  404:  session_not_found
+  409:  session_not_active | attempt_mismatch | lease_conflict
+  503:  lease_unavailable
+
+POST /internal/workers/heartbeat        // x-worker-secret + private peer
+  body: { sessionId, attempt, workerId, fence }
+  200:  { "ok": true, "lease": { sessionId, attempt, workerId, fence, ttlMs } }
+  409:  lease_lost
+
+POST /internal/workers/release          // x-worker-secret + private peer
+  body: { sessionId, attempt, workerId, fence }
+  200:  { "ok": true }
+  409:  lease_lost
 ```
+
+Outbox jobs use topic `transcode.start` and the keyless JSON payload
+`{"version":1,"sessionId","streamId","channelId","attempt","ingestNode"}`;
+the dispatcher publishes them to Redis Stream `stream:jobs` and marks
+`published_at` (or records a safe `last_error` code and retries). Delivery is
+at-least-once and worker leases deduplicate by session/attempt.
 
 MediaMTX's built-in hooks do not carry an event ID, so the event shipper adds
 `eventId`, timestamp, and HMAC signature. Auth hook and hook endpoints live on
@@ -673,20 +734,24 @@ Implemented:
 - `server/`: Postgres schema/migrations + bootstrap channel/key persisted in
   Postgres, `POST /api/streams`, `GET /api/streams/:id`,
   `GET /api/streams/:id/playback`, MediaMTX auth hook with Redis session
-  mapping, per-node path reconciler with Redis lease, CORS/body limits/security
-  headers, `/health` + `/ready`.
+  mapping, per-node path reconciler with Redis lease and reconnect grace
+  (`ending_at`), transactional outbox dispatcher (`transcode.start` ->
+  `stream:jobs`), worker lease/fencing hooks + private routes, fake worker
+  consumer, CORS/body limits/security headers, `/health` + `/ready`.
 - `origin/`: Bun HLS origin serving `/hls/<sessionId>/<file>` from the shared
   volume via Redis lookup, CORS, HEAD, single byte ranges, cache headers, and a
   bounded mapping cache for short Redis outages.
 - Verified end to end with synthetic `ffmpeg -f lavfi` publishers over RTMP
   and SRT in dev and prod profiles: auth hook, live transition, playlist and
-  segment delivery, wrong-key/duplicate denial, and offline cleanup.
+  segment delivery, wrong-key/duplicate denial, and offline cleanup. Also
+  smoke-tested outbox -> Redis Streams -> fake worker lease/heartbeat/release
+  and stale-fence/conflict rejection against local Postgres/Redis.
 
 Remaining Phase 1:
 - `client/`: `/watch/[id]` Next.js page + `HlsPlayer` client component with
   `hls.js`, native fallback, muted autoplay, retry/error UI, stats overlay.
 - Manual OBS acceptance pass. MediaMTX built-in HLS is Phase 1 only; Phase 2
-  replaces playback with worker manifests and adds signed hook events/outbox.
+  replaces playback with worker manifests and adds signed hook events.
 
 **Phase 2 — transcode ladder and ABR**
 - `worker/` package + Dockerfile: queue consumer + lease/fencing, ffprobe

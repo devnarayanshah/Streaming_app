@@ -18,7 +18,12 @@ export type Config = {
   mediaApiUrl: string;
   mediaNodeId: string;
   reconcilerIntervalMs: number;
+  reconnectGraceMs: number;
   runReconciler: boolean;
+  outboxIntervalMs: number;
+  runOutboxDispatcher: boolean;
+  workerHookSecret: string;
+  workerLeaseTtlMs: number;
 };
 
 const emptyToUndefined = (value: unknown) => (value === "" ? undefined : value);
@@ -101,9 +106,26 @@ const envSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().min(500).max(60_000).default(2000),
   ),
+  RECONNECT_GRACE_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(0).max(120_000).default(15_000),
+  ),
   RUN_RECONCILER: z.preprocess(
     emptyToUndefined,
     z.enum(["true", "false"]).default("true"),
+  ),
+  OUTBOX_POLL_INTERVAL_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(100).max(60_000).default(1000),
+  ),
+  RUN_OUTBOX_DISPATCHER: z.preprocess(
+    emptyToUndefined,
+    z.enum(["true", "false"]).default("true"),
+  ),
+  WORKER_HOOK_SECRET: z.string().min(32, "must be at least 32 characters"),
+  WORKER_LEASE_TTL_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(3000).max(120_000).default(15_000),
   ),
 });
 
@@ -133,6 +155,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     mediaApiUrl: value.MEDIA_API_URL,
     mediaNodeId: value.MEDIA_NODE_ID,
     reconcilerIntervalMs: value.RECONCILER_INTERVAL_MS,
+    reconnectGraceMs: value.RECONNECT_GRACE_MS,
     runReconciler: value.RUN_RECONCILER === "true",
+    outboxIntervalMs: value.OUTBOX_POLL_INTERVAL_MS,
+    runOutboxDispatcher: value.RUN_OUTBOX_DISPATCHER === "true",
+    workerHookSecret: value.WORKER_HOOK_SECRET,
+    workerLeaseTtlMs: value.WORKER_LEASE_TTL_MS,
   };
 }

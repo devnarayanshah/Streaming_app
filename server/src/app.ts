@@ -8,6 +8,12 @@ import type { MediaStore } from "./media/store";
 import { playbackRoutes } from "./playback/routes";
 import { streamRoutes } from "./streams/routes";
 import { systemRoutes } from "./system/routes";
+import type { WorkerLeaseStore } from "./workers/lease";
+import { workerRoutes } from "./workers/routes";
+import {
+  createWorkerLeaseDeps,
+  createWorkerLeaseService,
+} from "./workers/service";
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 
@@ -15,11 +21,17 @@ export function buildApp({
   db,
   config,
   mediaStore,
+  workerLeaseStore,
 }: {
   db: Db;
   config: Config;
   mediaStore: MediaStore;
+  workerLeaseStore: WorkerLeaseStore;
 }) {
+  const workerService = createWorkerLeaseService(
+    createWorkerLeaseDeps({ db, config, leaseStore: workerLeaseStore }),
+  );
+
   return new Elysia()
     .use(
       cors({
@@ -69,5 +81,6 @@ export function buildApp({
     .use(systemRoutes({ db }))
     .use(streamRoutes({ db }))
     .use(playbackRoutes({ db, config }))
-    .use(ingestRoutes({ db, config, mediaStore }));
+    .use(ingestRoutes({ db, config, mediaStore }))
+    .use(workerRoutes({ config, service: workerService }));
 }

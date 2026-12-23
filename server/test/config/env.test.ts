@@ -5,6 +5,7 @@ const base = {
   DATABASE_URL: "postgresql://user:pass@localhost:5432/app",
   REDIS_URL: "redis://localhost:6379",
   MEDIA_HOOK_SECRET: "a".repeat(32),
+  WORKER_HOOK_SECRET: "w".repeat(32),
 };
 
 describe("loadConfig", () => {
@@ -20,18 +21,29 @@ describe("loadConfig", () => {
     expect(config.mediaApiUrl).toBe("http://localhost:9997");
     expect(config.mediaNodeId).toBe("media-1");
     expect(config.reconcilerIntervalMs).toBe(2000);
+    expect(config.reconnectGraceMs).toBe(15_000);
     expect(config.runReconciler).toBe(true);
+    expect(config.outboxIntervalMs).toBe(1000);
+    expect(config.runOutboxDispatcher).toBe(true);
+    expect(config.workerLeaseTtlMs).toBe(15_000);
+    expect(config.workerHookSecret).toBe("w".repeat(32));
   });
 
-  test("requires postgres, redis, and a strong media hook secret", () => {
+  test("requires postgres, redis, and strong hook secrets", () => {
     expect(() => loadConfig({})).toThrow("DATABASE_URL");
     expect(() => loadConfig({ ...base, DATABASE_URL: "http://example.com" })).toThrow("postgres://");
     expect(() => loadConfig({ ...base, REDIS_URL: undefined })).toThrow("REDIS_URL");
     expect(() => loadConfig({ ...base, REDIS_URL: "http://example.com" })).toThrow("redis://");
     expect(() => loadConfig({ ...base, MEDIA_HOOK_SECRET: "short" })).toThrow("MEDIA_HOOK_SECRET");
+    expect(() => loadConfig({ ...base, WORKER_HOOK_SECRET: undefined })).toThrow(
+      "WORKER_HOOK_SECRET",
+    );
+    expect(() => loadConfig({ ...base, WORKER_HOOK_SECRET: "short" })).toThrow(
+      "WORKER_HOOK_SECRET",
+    );
   });
 
-  test("validates port, URLs, and origins", () => {
+  test("validates port, URLs, origins, and worker/outbox timings", () => {
     expect(() => loadConfig({ ...base, PORT: "70000" })).toThrow("PORT");
     expect(() => loadConfig({ ...base, PUBLIC_HLS_BASE_URL: "rtmp://wrong" })).toThrow(
       "PUBLIC_HLS_BASE_URL",
@@ -44,7 +56,25 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, RECONCILER_INTERVAL_MS: "100" })).toThrow(
       "RECONCILER_INTERVAL_MS",
     );
+    expect(() => loadConfig({ ...base, RECONNECT_GRACE_MS: "-1" })).toThrow(
+      "RECONNECT_GRACE_MS",
+    );
+    expect(() => loadConfig({ ...base, RECONNECT_GRACE_MS: "121000" })).toThrow(
+      "RECONNECT_GRACE_MS",
+    );
     expect(() => loadConfig({ ...base, RUN_RECONCILER: "maybe" })).toThrow("RUN_RECONCILER");
+    expect(() => loadConfig({ ...base, OUTBOX_POLL_INTERVAL_MS: "50" })).toThrow(
+      "OUTBOX_POLL_INTERVAL_MS",
+    );
+    expect(() => loadConfig({ ...base, RUN_OUTBOX_DISPATCHER: "maybe" })).toThrow(
+      "RUN_OUTBOX_DISPATCHER",
+    );
+    expect(() => loadConfig({ ...base, WORKER_LEASE_TTL_MS: "1000" })).toThrow(
+      "WORKER_LEASE_TTL_MS",
+    );
+    expect(() => loadConfig({ ...base, WORKER_LEASE_TTL_MS: "121000" })).toThrow(
+      "WORKER_LEASE_TTL_MS",
+    );
   });
 
   test("normalizes URLs and CSV origins", () => {
@@ -54,12 +84,20 @@ describe("loadConfig", () => {
       PUBLIC_INGEST_RTMP_URL: "rtmp://ingest.example:1935/",
       PUBLIC_HLS_BASE_URL: "https://cdn.example/hls/",
       MEDIA_API_URL: "http://media:9997/",
+      RECONNECT_GRACE_MS: "30000",
       RUN_RECONCILER: "false",
+      OUTBOX_POLL_INTERVAL_MS: "2500",
+      RUN_OUTBOX_DISPATCHER: "false",
+      WORKER_LEASE_TTL_MS: "30000",
     });
     expect(config.corsOrigins).toEqual(["https://a.example", "https://b.example"]);
     expect(config.publicIngest.rtmp).toBe("rtmp://ingest.example:1935");
     expect(config.publicHlsBaseUrl).toBe("https://cdn.example/hls");
     expect(config.mediaApiUrl).toBe("http://media:9997");
+    expect(config.reconnectGraceMs).toBe(30_000);
     expect(config.runReconciler).toBe(false);
+    expect(config.outboxIntervalMs).toBe(2500);
+    expect(config.runOutboxDispatcher).toBe(false);
+    expect(config.workerLeaseTtlMs).toBe(30_000);
   });
 });

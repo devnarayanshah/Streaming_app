@@ -165,6 +165,7 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `POSTGRES_PASSWORD` | yes | — | Database password |
 | `REDIS_PASSWORD` | yes | — | Redis `requirepass` value |
 | `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL |
+| `WORKER_HOOK_SECRET` | yes | — | Shared secret sent in `x-worker-secret` for internal worker lease/heartbeat/release routes |
 | `NEXT_PUBLIC_API_URL` | no | `http://localhost:8000` | API URL used by the browser in dev |
 | `PROD_NEXT_PUBLIC_API_URL` | no | `http://localhost:8001` | API URL baked into the prod frontend build |
 | `DEV_FRONTEND_PORT` | no | `3000` | Host port for the dev frontend |
@@ -186,6 +187,9 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `PROD_PUBLIC_INGEST_SRT_URL` | no | `srt://localhost:8891` | Public prod SRT base |
 | `PROD_PUBLIC_HLS_BASE_URL` | no | `http://localhost:8081/hls` | Public prod HLS base |
 | `RECONCILER_INTERVAL_MS` | no | `2000` | Reconciler poll interval for both profiles |
+| `RECONNECT_GRACE_MS` | no | `15000` | Time a live session waits in `ending` for an encoder reconnect before finalizing |
+| `OUTBOX_POLL_INTERVAL_MS` | no | `1000` | Outbox dispatcher poll interval |
+| `WORKER_LEASE_TTL_MS` | no | `15000` | Redis worker lease TTL refreshed by heartbeats |
 | `CORS_ORIGINS` / `PROD_CORS_ORIGINS` | no | `http://localhost:3000` / `3001` | Origin allowlists for API + HLS origin |
 | `UID` | no | `1000` | Host user id for dev bind mounts |
 | `GID` | no | `1000` | Host group id for dev bind mounts |
@@ -195,8 +199,9 @@ matching URL before rebuilding the prod frontend.
 
 Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
 `PORT`, `HOST`, `MEDIA_API_URL` (`http://media-dev:9997` or
-`http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`), and
-`RUN_RECONCILER=true`. The origin receives `REDIS_URL`, `HLS_ROOT=/hls`, and
+`http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`),
+`RUN_RECONCILER=true`, and `RUN_OUTBOX_DISPATCHER=true`. The origin receives
+`REDIS_URL`, `HLS_ROOT=/hls`, and
 `CORS_ORIGINS`. The frontend receives `INTERNAL_API_URL` for
 container-to-container calls. Running the server outside Compose requires the
 additional variables listed in `server/.env.example` and `origin/.env.example`.
@@ -241,9 +246,11 @@ Streaming_app/
 │   │   ├── playback/           # playback URL resolution + HTTP routes
 │   │   ├── ingest/             # MediaMTX auth hook + per-node reconciler
 │   │   ├── media/              # MediaMTX API client + Redis session store
+│   │   ├── outbox/             # transcode.start payloads, dispatcher, Redis Stream publisher
+│   │   ├── workers/            # worker lease/fencing store, hooks, private routes
 │   │   ├── redis/              # ioredis client
 │   │   ├── http/               # validation, errors, secret comparison
-│   │   ├── scripts/            # db:migrate, db:seed
+│   │   ├── scripts/            # db:migrate, db:seed, fake-worker
 │   │   └── system/             # /health, /ready
 │   ├── test/                   # bun:test suites (separate from src)
 │   └── package.json
@@ -333,6 +340,18 @@ consistent JSON shape.
 | `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), active session, renditions |
 | `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or `{"status":"live","url":".../<sessionId>/index.m3u8","expiresAt":null}` |
 | `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (publish key validation, private-IP rules) |
+| `POST` | `/internal/workers/lease` | Acquire/renew an idempotent worker lease for a session/attempt; returns a fencing token |
+| `POST` | `/internal/workers/heartbeat` | Renew a worker lease; stale fencing tokens return `409 lease_lost` |
+| `POST` | `/internal/workers/release` | Release a worker lease; stale fencing tokens return `409 lease_lost` |
+
+Worker routes require the `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a
+private-network peer; they are not meant to be exposed publicly. The acquire
+endpoint keys leases by `worker:lease:<sessionId>` with a monotonic
+`worker:fence:<sessionId>` counter in Redis. Acquire rejects missing/inactive
+sessions, attempt mismatches, and conflicting workers; the lease TTL is
+`WORKER_LEASE_TTL_MS`. Nothing in a lease response or transcode payload reveals
+the stream key — workers resolve the internal ingest path from
+`hls:session:<sessionId>` in Redis.
 
 The stream API is keyed to the seeded bootstrap channel for now; there is no
 auth or channel/stream CRUD yet. Stream keys are created/rotated with the seed
@@ -358,6 +377,34 @@ The server reads `PORT` (default `8000`), `HOST` (default `0.0.0.0`), and the
 env vars shown in `server/.env.example`. Publish validation enforces one active
 session per channel, rejects bad/revoked keys with 401, returns 409 for a
 duplicate publisher, and binds `hls:session:<sessionId>` in Redis with a TTL.
+If a publisher reconnects while the channel's previous session is `ending`
+within `RECONNECT_GRACE_MS`, the API resumes that session instead of returning
+409; a fresh session is created only after the grace window expires.
+
+When the reconciler moves a session `ingesting -> live`, it inserts a
+`transcode.start` outbox row in the same Postgres transaction. The outbox
+payload contains only IDs, attempt, and ingest node — never the stream key.
+An outbox dispatcher claims pending rows with `FOR UPDATE SKIP LOCKED` and
+publishes them to the Redis Stream `stream:jobs`; delivery is at-least-once
+and workers deduplicate via their session/attempt lease. Resuming an `ending`
+session does not enqueue a second job.
+
+A fake worker exercises the full contract locally:
+
+```bash
+# inside the backend dev container:
+bun run worker:fake
+
+# or from the repo root on the host with the server env exported:
+cd server
+bun run worker:fake
+# optional: WORKER_API_URL=http://localhost:8000 WORKER_ID=fake-worker \
+#   WORKER_LEASE_TTL_MS=15000 FAKE_WORK_MS=3000 bun run worker:fake
+```
+
+It consumes `stream:jobs` through consumer group `workers`, acquires a lease,
+heartbeats while doing simulated work, checks the Redis ingest binding without
+logging its value, releases the lease, and ACKs the stream entry.
 
 ---
 
@@ -385,10 +432,13 @@ bun run db:seed -- --rotate  # rotate key and print the new key once
 ```
 
 Tables so far: `channels`, `stream_keys` (SHA-256 hashes, no raw keys),
-`streams`, `stream_sessions` (status, ingest/media node, error, timestamps),
-plus `webhook_events`/`outbox`/`recordings` for later phases. Session status
-moves `ingesting -> live` and `live -> offline|errored` via the per-node
-reconciler; the Redis mapping is removed when a session finalizes.
+`streams`, `stream_sessions` (status, ingest/media node, error, timestamps,
+plus `ending_at` for reconnect grace), `outbox` (atomically written
+`transcode.start` jobs), plus `webhook_events`/`recordings` for later phases.
+Session status moves `ingesting -> live` via the per-node reconciler, and
+`live|degraded -> ending -> live` resumes within the grace window or is
+finalized `offline|errored` after it; the Redis mapping is removed when a
+session finalizes.
 
 ### Redis
 
@@ -396,6 +446,12 @@ reconciler; the Redis mapping is removed when a session finalizes.
 docker compose --profile dev exec redis \
   sh -c 'redis-cli -a "$REDIS_PASSWORD" ping'
 ```
+
+Live Redis state: `hls:session:<sessionId>` (internal ingest path, TTL),
+`reconciler:stream-sessions:<mediaNodeId>` (reconciler lock), `stream:jobs`
+(transcode command stream consumed by group `workers`), and
+`worker:lease:<sessionId>` / `worker:fence:<sessionId>` (worker ownership TTL
+and monotonic fencing counter).
 
 ### Reset data
 
@@ -523,7 +579,8 @@ version:
   local disk on the same node as its origin.
 - **Postgres** — durable state (channels, streams, sessions, keys, webhooks,
   outbox).
-- **Redis** — live state, transcode job stream with leases, presence, pub/sub.
+- **Redis** — live state, `stream:jobs` transcode command stream, worker
+  leases/fencing counters, presence, pub/sub.
 
 Two rules drive the design:
 
@@ -531,8 +588,10 @@ Two rules drive the design:
    Postgres is down, active playback and media processes keep running; if
    Redis drops briefly, the origin falls back to a bounded local mapping cache.
    New publishes/reconnects and new transcode jobs wait for the control plane.
-   Phase 1 repairs lifecycle `ingesting -> live -> offline` through the
-   reconciler + Redis lease; Phase 2 adds signed hooks/outbox.
+   Phase 1 repairs lifecycle `ingesting -> live -> ending -> offline` through
+   the reconciler + Redis lease, with a reconnect grace window and an
+   outbox-to-Redis-Streams `transcode.start` handoff; Phase 2 adds the real
+   FFmpeg worker and signed ingest hooks.
 2. **Separate services by failure domain and scaling axis.** API is stateless,
    workers are CPU/GPU-bound, MediaMTX is network-bound, origin is
    disk/egress-bound. Worker and origin scale together as a media node because
@@ -601,7 +660,8 @@ cd origin && bun run typecheck && bun test
 - [x] MediaMTX in Compose (RTMP, SRT, built-in HLS passthrough, auth hook, metrics)
 - [x] Seeded/persisted channel stream key + ingest URLs (keys survive API restart)
 - [x] Stream API + playback info + MediaMTX auth hook
-- [x] Live/offline status via reconciler (signed hook shipper deferred to Phase 2+)
+- [x] Live/offline status via reconciler, reconnect grace window (`ending`), and outbox-backed `transcode.start` jobs
+- [x] Worker lease/fencing HTTP contract + Redis Streams consumer tested with a fake worker
 - [x] Synthetic FFmpeg RTMP/SRT publisher verification
 - [ ] Next.js `/watch/[id]` page with hls.js (ABR, retries, muted autoplay, stats overlay)
 - [ ] OBS acceptance pass (valid/invalid key, disconnect/reconnect)
@@ -610,7 +670,7 @@ cd origin && bun run typecheck && bun test
 
 - [ ] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
 - [ ] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
-- [ ] Signed ingest hook shipper + webhook dedupe/outbox (distroless MediaMTX hook replacement)
+- [ ] Signed ingest hook shipper + webhook dedupe (distroless MediaMTX hook replacement)
 - [ ] Caddy/nginx origin option alongside/replacing the Bun origin for TLS/CDN features
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
 
@@ -618,7 +678,8 @@ cd origin && bun run typecheck && bun test
 
 - [x] Postgres schema and migrations (channels, streams, sessions, keys; later-phase tables scaffolded)
 - [x] Phase 1 session state machine with reconciler and idempotent transitions
-- [ ] Signed hooks + outbox dispatcher, reconnect grace window
+- [x] Reconnect grace window, outbox dispatcher, and worker lease/fencing contract (fake worker)
+- [ ] Signed ingest hooks + webhook dedupe
 - [ ] Viewer status/counts via Redis (no DB writes per viewer)
 
 **Phase 4 — interactivity and low latency**

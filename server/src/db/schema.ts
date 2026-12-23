@@ -97,6 +97,9 @@ export const streamSessions = pgTable(
     error: text("error"),
     viewerPeak: integer("viewer_peak"),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
+    // Set when a live session loses its publisher; the reconciler keeps the
+    // session open until endingAt + reconnect grace expires. Cleared on resume.
+    endingAt: timestamp("ending_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
   },
   (table) => [

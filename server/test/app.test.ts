@@ -3,13 +3,16 @@ import { buildApp } from "../src/app";
 import { loadConfig } from "../src/config/env";
 import type { Db } from "../src/db/client";
 import type { MediaStore } from "../src/media/store";
+import type { WorkerLeaseStore } from "../src/workers/lease";
 
 const hookSecret = "hook-secret-".padEnd(32, "x");
+const workerSecret = "worker-secret-".padEnd(32, "x");
 
 const config = loadConfig({
   DATABASE_URL: "postgresql://user:pass@localhost:5432/app",
   REDIS_URL: "redis://localhost:6379",
   MEDIA_HOOK_SECRET: hookSecret,
+  WORKER_HOOK_SECRET: workerSecret,
   CORS_ORIGINS: "https://app.example",
 });
 
@@ -21,11 +24,24 @@ const mediaStore: MediaStore = {
   async deleteSessionMediaPath() {},
 };
 
+const workerLeaseStore: WorkerLeaseStore = {
+  async acquire() {
+    return { ok: true, fence: 1, reused: false };
+  },
+  async renew() {
+    return { ok: true };
+  },
+  async release() {
+    return { ok: true };
+  },
+};
+
 function appWithDb(execute: (query: unknown) => Promise<unknown> = async () => []) {
   return buildApp({
     db: { execute } as unknown as Db,
     config,
     mediaStore,
+    workerLeaseStore,
   });
 }
 
@@ -132,5 +148,38 @@ describe("app", () => {
       }),
     );
     expect(response.status).toBe(400);
+  });
+
+  test("protects worker lease routes with the x-worker-secret header", async () => {
+    const app = appWithDb();
+    const body = JSON.stringify({
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      attempt: 1,
+      workerId: "worker-1",
+    });
+
+    const denied = await app.handle(
+      new Request("http://localhost/internal/workers/lease", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-worker-secret": "wrong",
+        },
+        body,
+      }),
+    );
+    expect(denied.status).toBe(403);
+
+    const allowed = await app.handle(
+      new Request("http://localhost/internal/workers/lease", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-worker-secret": workerSecret,
+        },
+        body: JSON.stringify({ sessionId: "not-a-uuid" }),
+      }),
+    );
+    expect(allowed.status).toBe(400);
   });
 });

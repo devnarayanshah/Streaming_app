@@ -15,6 +15,13 @@
       "when": 1797947589454,
       "tag": "0001_small_sersi",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798034583034,
+      "tag": "0002_steady_fixer",
+      "breakpoints": true
     }
   ]
 }

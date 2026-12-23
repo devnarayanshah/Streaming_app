@@ -8,8 +8,9 @@ working, then adding a transcode ladder and ABR. System-level design lives in
 Stack roles:
 
 - **Next.js (`client/`)** — the web app and the video player (`hls.js`).
-- **Elysia (`server/`)** — control-plane API: streams, stream keys, lifecycle,
-  playback info. Not in the media path.
+- **Elysia (`server/`)** — control-plane API: streams, stream keys, lifecycle
+  (including reconnect grace and the outbox -> `stream:jobs` dispatcher),
+  playback info, and the worker lease/fencing hooks. Not in the media path.
 - **MediaMTX (`media/`)** — ingest server: accepts RTMP/SRT, terminates the
   publisher connection, calls the API auth hook, writes built-in fMP4 HLS in
   Phase 1, and exposes the internal API/metrics used by the reconciler.
@@ -337,6 +338,25 @@ fixed names. In Phase 2 the entry playlist is the worker-generated
 Test at least: 30fps and 60fps sources, 720p and 1080p, no audio, mono audio,
 portrait video, encoder reconnect, and a long (2h+) run.
 
+Exercise the transcode job and worker lease contract without FFmpeg by running
+the fake worker alongside the API with the outbox dispatcher enabled:
+
+```bash
+cd server
+bun run worker:fake   # uses REDIS_URL, WORKER_HOOK_SECRET, WORKER_API_URL
+```
+
+When a session transitions `ingesting -> live`, the reconciler inserts a
+`transcode.start` outbox row; the dispatcher publishes it to `stream:jobs`. The
+fake worker consumes group `workers`, acquires `/internal/workers/lease`,
+heartbeats every `WORKER_LEASE_TTL_MS / 3` (capped at 2s), resolves the
+session's internal binding from `hls:session:<sessionId>` without logging it,
+simulates `FAKE_WORK_MS` of work, releases the lease, and ACKs. A second worker
+gets `409 lease_conflict`; stale heartbeat/release tokens get `409 lease_lost`.
+Set `WORKER_ID`, `WORKER_LEASE_TTL_MS`, `FAKE_WORK_MS`, and `FAKE_BLOCK_MS` to
+tune the smoke run. The lease endpoints require `x-worker-secret` and a private
+peer address, so keep the API and worker on the private network.
+
 ## Edge-case checklist
 
 ### Ingest
@@ -344,7 +364,8 @@ portrait video, encoder reconnect, and a long (2h+) run.
 - [x] Second publisher with the same key is rejected or takes over cleanly
       (Phase 1 rejects with `409 publish_conflict`; never two active sessions
       per channel).
-- [ ] Encoder reconnect within the grace window keeps the same session.
+- [x] Encoder reconnect within the grace window keeps the same session
+      (`RECONNECT_GRACE_MS`; auth hook and reconciler resume `ending` sessions).
 - [ ] Invalid/revoked key rejected at the auth hook (wrong/unknown key
       returns 401; rotation currently updates the key hash and does not kill an
       already-running session yet).
@@ -362,6 +383,8 @@ portrait video, encoder reconnect, and a long (2h+) run.
 
 ### Transcode and packaging
 
+- [x] Worker lease/fencing contract rejects conflicting workers and stale
+      tokens; fake worker consumes `stream:jobs`, heartbeats, releases, and ACKs.
 - [ ] FFmpeg killed with `SIGKILL`: supervisor restarts in a new attempt
       directory, updates master atomically, and viewers recover.
 - [ ] Worker restart/resume does not leave orphan FFmpeg processes or orphan
@@ -401,9 +424,12 @@ portrait video, encoder reconnect, and a long (2h+) run.
   built-in HLS; tune its segment duration).
 - Public playback URL does not expose the ingest stream key
   (`/hls/<sessionId>/index.m3u8`; key only in Redis/internal path).
-- Encoder disconnect/reconnect recovers without restarting the server
-  (Phase 1 creates a new session after the old one finalizes; no grace window
-  yet).
+- Encoder disconnect/reconnect inside `RECONNECT_GRACE_MS` resumes the same
+  session (`ending -> live`) without enqueueing a second transcode job; after
+  the grace expires the old session finalizes `offline` and a reconnect creates
+  a new session. The reconciler inserts `transcode.start` outbox rows on
+  `ingesting -> live`, the dispatcher publishes them to Redis Streams, and the
+  worker lease endpoints enforce session/attempt ownership with fencing tokens.
 - No leftover FFmpeg/worker processes after a stream ends (Phase 2+).
 - API restart keeps stream keys valid.
 - Origin keeps serving active sessions through a brief Redis outage using its

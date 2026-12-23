@@ -20,11 +20,13 @@ export function createAuthDeps({
       return key?.channelId ?? null;
     },
     async startSession(channelId) {
-      const result = await startSessionForChannel(db, channelId, config.mediaNodeId);
+      const result = await startSessionForChannel(db, channelId, config.mediaNodeId, {
+        reconnectGraceMs: config.reconnectGraceMs,
+      });
       if (!result.ok) {
         return { ok: false, reason: result.reason };
       }
-      return { ok: true, sessionId: result.session.id };
+      return { ok: true, sessionId: result.session.id, resumed: result.resumed };
     },
     async bindMediaPath(sessionId, mediaPath) {
       await mediaStore.setSessionMediaPath(sessionId, mediaPath, SESSION_MEDIA_TTL_SECONDS);

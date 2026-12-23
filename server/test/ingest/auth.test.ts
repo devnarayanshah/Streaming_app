@@ -133,6 +133,28 @@ describe("authorizePublish", () => {
     expect(decision.code).toBe("publish_conflict");
   });
 
+  test("does not abort a resumed ending session if its binding refresh fails", async () => {
+    let aborted = false;
+    const decision = await authorizePublish(
+      auth(),
+      deps({
+        async startSession() {
+          return { ok: true, sessionId: "session-1", resumed: true };
+        },
+        async bindMediaPath() {
+          throw new Error("redis down");
+        },
+        async abortSession() {
+          aborted = true;
+        },
+      }),
+    );
+    expect(decision.ok).toBe(false);
+    if (decision.ok) return;
+    expect(decision.status).toBe(503);
+    expect(aborted).toBe(false);
+  });
+
   test("aborts the session if the media binding cannot be stored", async () => {
     let aborted = null as { sessionId: string; error: string } | null;
     const decision = await authorizePublish(

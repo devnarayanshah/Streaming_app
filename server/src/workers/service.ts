@@ -15,6 +15,7 @@ export type WorkerLeaseDeps = {
   findSession: (sessionId: string) => Promise<WorkerSession | null>;
   leaseStore: WorkerLeaseStore;
   leaseTtlMs: number;
+  activeStatuses?: StreamSessionStatus[];
 };
 
 export type WorkerLease = {
@@ -70,11 +71,12 @@ function leaseError(
 export function createWorkerLeaseService(deps: WorkerLeaseDeps): WorkerLeaseService {
   return {
     async acquire(input) {
+      const activeStatuses = deps.activeStatuses ?? ACTIVE_LEASE_STATUSES;
       const session = await deps.findSession(input.sessionId);
       if (!session) {
         return leaseError(404, "session_not_found", "Session not found");
       }
-      if (!ACTIVE_LEASE_STATUSES.includes(session.status)) {
+      if (!activeStatuses.includes(session.status)) {
         return leaseError(409, "session_not_active", "Session is not active");
       }
       if (session.attempt !== input.attempt) {
@@ -104,6 +106,22 @@ export function createWorkerLeaseService(deps: WorkerLeaseDeps): WorkerLeaseServ
     },
 
     async renew(input) {
+      const activeStatuses = deps.activeStatuses ?? ACTIVE_LEASE_STATUSES;
+      // Heartbeats double as the worker's stop signal: once the session is
+      // finalized, stop encoding promptly. DB/Redis failures throw and the
+      // route reports 503, which workers treat as transient rather than as a
+      // lease loss.
+      const session = await deps.findSession(input.sessionId);
+      if (!session) {
+        return leaseError(404, "session_not_found", "Session not found");
+      }
+      if (!activeStatuses.includes(session.status)) {
+        return leaseError(409, "session_not_active", "Session is not active");
+      }
+      if (session.attempt !== input.attempt) {
+        return leaseError(409, "attempt_mismatch", "Job attempt does not match session");
+      }
+
       const renewed = await deps.leaseStore.renew({
         sessionId: input.sessionId,
         attempt: input.attempt,

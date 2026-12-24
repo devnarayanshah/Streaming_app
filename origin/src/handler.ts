@@ -4,13 +4,16 @@ import {
   parseHlsRequest,
   parseRangeHeader,
   resolveHlsFilePath,
+  resolveWorkerHlsFilePath,
   validateMediaPath,
+  validateWorkerOutputPath,
 } from "./hls";
 
 export type HandlerOptions = {
   hlsRoot: string;
   corsOrigins: string[];
   getMediaPath: (sessionId: string) => Promise<string | null>;
+  getOutputPath?: (sessionId: string) => Promise<string | null>;
 };
 
 function corsHeaders(origin: string | null, allowedOrigins: string[]): Record<string, string> {
@@ -76,17 +79,47 @@ export function createHandler(
       return noStoreResponse(404, "Not found", cors);
     }
 
-    let mediaPath: string | null;
-    try {
-      mediaPath = validateMediaPath(await options.getMediaPath(parsed.sessionId));
-    } catch {
-      return noStoreResponse(503, "Service unavailable", cors);
-    }
-    if (!mediaPath) {
-      return noStoreResponse(404, "Not found", cors);
+    // Worker output takes precedence once a valid output binding exists. The
+    // binding is session-scoped and only contains `worker/<uuid>/<run>`.
+    let filePath: string | null = null;
+    let workerOutput = false;
+    if (options.getOutputPath) {
+      let outputValue: string | null;
+      try {
+        outputValue = await options.getOutputPath(parsed.sessionId);
+      } catch {
+        return noStoreResponse(503, "Service unavailable", cors);
+      }
+      if (validateWorkerOutputPath(parsed.sessionId, outputValue)) {
+        filePath = resolveWorkerHlsFilePath(options.hlsRoot, parsed.sessionId, parsed.file);
+        if (!filePath) {
+          return noStoreResponse(404, "Not found", cors);
+        }
+        workerOutput = true;
+      }
     }
 
-    const filePath = resolveHlsFilePath(options.hlsRoot, mediaPath, parsed.file);
+    if (!workerOutput) {
+      let mediaPath: string | null = null;
+      try {
+        mediaPath = validateMediaPath(await options.getMediaPath(parsed.sessionId));
+      } catch {
+        return noStoreResponse(503, "Service unavailable", cors);
+      }
+      if (!mediaPath) {
+        return noStoreResponse(404, "Not found", cors);
+      }
+      // Phase 1 MediaMTX output is flat (`/<file>`); reject nested worker
+      // paths rather than resolving them inside the ingest directory.
+      if (parsed.file.includes("/")) {
+        return noStoreResponse(404, "Not found", cors);
+      }
+      filePath = resolveHlsFilePath(options.hlsRoot, mediaPath, parsed.file);
+      if (!filePath) {
+        return noStoreResponse(404, "Not found", cors);
+      }
+    }
+
     if (!filePath) {
       return noStoreResponse(404, "Not found", cors);
     }
@@ -100,7 +133,7 @@ export function createHandler(
     const headers = new Headers({
       ...cors,
       "content-type": contentTypeFor(parsed.file),
-      "cache-control": cacheControlFor(parsed.file),
+      "cache-control": cacheControlFor(parsed.file, { workerOutput }),
       "accept-ranges": "bytes",
     });
 

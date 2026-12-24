@@ -3,10 +3,22 @@ import type { Config } from "../config/env";
 import type { Db } from "../db/client";
 import { errorBody } from "../http/errors";
 import { parseInput, uuidParamSchema } from "../http/validation";
+import {
+  parseSessionOutputPath,
+  type MediaOutputStore,
+} from "../media/output-store";
 import { findStreamWithSession } from "../streams/service";
 import { resolvePlayback } from "./playback";
 
-export function playbackRoutes({ db, config }: { db: Db; config: Config }) {
+export function playbackRoutes({
+  db,
+  config,
+  mediaOutputStore,
+}: {
+  db: Db;
+  config: Config;
+  mediaOutputStore?: MediaOutputStore;
+}) {
   return new Elysia().get("/api/streams/:id/playback", async ({ params, status }) => {
     const parsed = parseInput(uuidParamSchema, params);
     if (!parsed.ok) {
@@ -18,6 +30,20 @@ export function playbackRoutes({ db, config }: { db: Db; config: Config }) {
       return status(404, errorBody("stream_not_found", "Stream not found"));
     }
 
-    return resolvePlayback(config.publicHlsBaseUrl, found.session);
+    let workerOutput = false;
+    if (mediaOutputStore && found.session) {
+      try {
+        const outputPath = await mediaOutputStore.getSessionOutputPath(found.session.id);
+        workerOutput = parseSessionOutputPath(found.session.id, outputPath) !== null;
+      } catch (error) {
+        // Keep playback available through the Phase 1 ingest HLS path if the
+        // optional output binding lookup fails transiently.
+        console.error("playback output binding lookup failed", {
+          name: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }
+
+    return resolvePlayback(config.publicHlsBaseUrl, found.session, { workerOutput });
   });
 }

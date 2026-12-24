@@ -1,15 +1,22 @@
 import { resolve, sep } from "node:path";
 
 export const SESSION_MEDIA_KEY_PREFIX = "hls:session:";
+export const SESSION_OUTPUT_KEY_PREFIX = "hls:output:";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MEDIA_PATH_RE = /^live\/[A-Za-z0-9_-]{16,128}$/;
+const RUN_RE = /^[1-9][0-9]{0,5}$/;
+const VARIANT_RE = /^[0-9]{1,3}$/;
 const ALLOWED_EXTENSIONS = new Set([".m3u8", ".mp4", ".m4s", ".ts"]);
 
 export function sessionMediaKey(sessionId: string): string {
   return `${SESSION_MEDIA_KEY_PREFIX}${sessionId}`;
+}
+
+export function sessionOutputKey(sessionId: string): string {
+  return `${SESSION_OUTPUT_KEY_PREFIX}${sessionId}`;
 }
 
 export type HlsRequest = {
@@ -20,14 +27,24 @@ export type HlsRequest = {
 export function parseHlsRequest(pathname: string): HlsRequest | null {
   if (!pathname.startsWith("/hls/")) return null;
   const segments = pathname.slice("/hls/".length).split("/");
-  if (segments.length !== 2) return null;
+  if (segments.length < 2 || segments.length > 4) return null;
 
-  const [sessionId, file] = segments;
-  if (!sessionId || !file) return null;
+  const [sessionId, ...rest] = segments;
+  if (!sessionId || rest.length === 0) return null;
   if (!UUID_RE.test(sessionId)) return null;
-  if (!isSafeFileName(file)) return null;
 
-  return { sessionId, file };
+  if (rest.length === 1) {
+    const [file] = rest;
+    if (!file || !isSafeFileName(file)) return null;
+    return { sessionId, file };
+  }
+
+  if (rest.length !== 3) return null;
+  const [run, variant, file] = rest;
+  if (!run || !variant || !file) return null;
+  if (!RUN_RE.test(run) || !VARIANT_RE.test(variant)) return null;
+  if (!isSafeFileName(file)) return null;
+  return { sessionId, file: `${run}/${variant}/${file}` };
 }
 
 export function isSafeFileName(file: string): boolean {
@@ -38,9 +55,41 @@ export function isSafeFileName(file: string): boolean {
   return ALLOWED_EXTENSIONS.has(file.slice(dot).toLowerCase());
 }
 
+export function isSafeNestedFilePath(file: string): boolean {
+  const segments = file.split("/");
+  if (segments.length === 1) {
+    const [single] = segments;
+    return Boolean(single && isSafeFileName(single));
+  }
+  if (segments.length !== 3) return false;
+  const [run, variant, leaf] = segments;
+  if (!run || !variant || !leaf) return false;
+  if (!RUN_RE.test(run) || !VARIANT_RE.test(variant)) return false;
+  return isSafeFileName(leaf);
+}
+
 export function validateMediaPath(value: string | null): string | null {
   if (!value) return null;
   return MEDIA_PATH_RE.test(value) ? value : null;
+}
+
+export type WorkerOutputPath = {
+  sessionId: string;
+  run: number;
+};
+
+export function validateWorkerOutputPath(
+  sessionId: string,
+  value: string | null,
+): WorkerOutputPath | null {
+  if (!value || !UUID_RE.test(sessionId)) return null;
+  const prefix = `worker/${sessionId}/`;
+  if (!value.startsWith(prefix)) return null;
+  const runPart = value.slice(prefix.length);
+  if (!RUN_RE.test(runPart)) return null;
+  const run = Number(runPart);
+  if (!Number.isSafeInteger(run) || run < 1) return null;
+  return { sessionId, run };
 }
 
 export function resolveHlsFilePath(
@@ -57,6 +106,20 @@ export function resolveHlsFilePath(
   return target;
 }
 
+export function resolveWorkerHlsFilePath(
+  hlsRoot: string,
+  sessionId: string,
+  file: string,
+): string | null {
+  if (!UUID_RE.test(sessionId)) return null;
+  if (!isSafeNestedFilePath(file)) return null;
+
+  const root = resolve(hlsRoot);
+  const target = resolve(root, sessionId, file);
+  if (!target.startsWith(`${root}${sep}`)) return null;
+  return target;
+}
+
 export function contentTypeFor(file: string): string {
   const lower = file.toLowerCase();
   if (lower.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
@@ -66,9 +129,15 @@ export function contentTypeFor(file: string): string {
   return "application/octet-stream";
 }
 
-export function cacheControlFor(file: string): string {
+export function cacheControlFor(
+  file: string,
+  options: { workerOutput?: boolean } = {},
+): string {
   if (file.toLowerCase().endsWith(".m3u8")) {
     return "no-cache, no-store, must-revalidate";
+  }
+  if (options.workerOutput) {
+    return "public, max-age=31536000, immutable";
   }
   return "public, max-age=300";
 }

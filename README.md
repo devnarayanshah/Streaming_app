@@ -1,20 +1,20 @@
 # Streaming App
 
 A self-hosted live streaming platform (Twitch/YouTube shape). The control
-plane, Phase 1 ingest, and session-scoped HLS playback are in place; the watch
-page is next.
+plane, ingest, session-scoped HLS playback, and the Phase 2 FFmpeg transcoder
+worker are in place; the watch page is next.
 
 The app is:
 
 - **`client/`** — Next.js 16 web app and player (App Router, Turbopack, Tailwind CSS 4)
-- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, auth hook, reconciler, playback info)
+- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, auth hook, reconciler, playback info, worker leases)
 - **`media/`** — MediaMTX config for RTMP/SRT ingest and built-in fMP4 HLS passthrough
+- **`worker/`** — Bun FFmpeg worker: consumes `stream:jobs`, probes sources, builds the H.264/AAC ladder, publishes the master playlist/output binding, and sweeps old HLS output
 - **`origin/`** — Bun HLS origin resolving `/hls/<sessionId>/...` through Redis and serving files from the shared HLS volume
 - **Postgres 17** — durable state
-- **Redis 7** — session-to-media mappings, reconciler leases, and later queues/presence
+- **Redis 7** — session-to-media mappings, outbox/transcode stream, worker leases/fencing, and output bindings
 
-The media path later adds an FFmpeg worker for the transcode ladder. Next.js
-and Elysia stay out of the media path — they do not ingest, transcode, or serve
+Next.js and Elysia stay out of the media path — they do not ingest, transcode, or serve
 video segments.
 
 Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design,
@@ -27,10 +27,12 @@ healthchecks, and a small image that installs dependencies into a volume. The
 `prod` profile builds hardened standalone images. The two use separate host
 ports, so you can run either one — or both at once.
 
-> **Status:** Phase 1 media path works end to end (RTMP/SRT publish, auth hook,
-> live/offline reconciliation, origin delivery). The frontend is still the
-> Create Next App screen; the Next.js watch page with hls.js is next. See
-> [Roadmap](#roadmap) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> **Status:** Phase 1 media ingest/playback and the Phase 2 FFmpeg worker
+> (lease/fencing, preflight, HLS ladder, output binding, sweeper) are
+> implemented and tested, including real-FFmpeg integration tests. The
+> frontend is still the Create Next App screen; the Next.js watch page with
+> `hls.js` is next. See [Roadmap](#roadmap) and
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -66,12 +68,13 @@ ports, so you can run either one — or both at once.
 cp .env.example .env
 ```
 
-Generate three secrets and put them in `.env`:
+Generate four secrets and put them in `.env`:
 
 ```bash
 openssl rand -hex 32   # POSTGRES_PASSWORD
 openssl rand -hex 32   # REDIS_PASSWORD
 openssl rand -hex 32   # MEDIA_HOOK_SECRET
+openssl rand -hex 32   # WORKER_HOOK_SECRET
 ```
 
 Set `UID` and `GID` to your host user so bind-mounted files stay editable:
@@ -94,8 +97,9 @@ make prod-fg    # production stack, foreground logs
 ```
 
 `make dev` is shorthand for `docker compose --profile dev up -d --build`. The
-first start installs `client/node_modules` and `server/node_modules` into
-volumes (about 10–30 seconds). Later starts reuse them.
+first start installs `client/node_modules`, `server/node_modules`, and
+`worker/node_modules` into volumes (about 10–30 seconds). Later starts reuse
+them.
 
 | Environment | Frontend | API | Origin | RTMP ingest | SRT ingest |
 |---|---|---|---|---|---|
@@ -104,8 +108,8 @@ volumes (about 10–30 seconds). Later starts reuse them.
 
 Dev and prod use different host ports, so `make dev` and `make prod` can run at
 the same time. Postgres (`127.0.0.1:5432`) and Redis (`127.0.0.1:6379`) are
-shared by both; each profile also has its own `media`/`origin` pair and HLS
-volume (`hls_dev` / `hls_prod`).
+shared by both; each profile also has its own `media`/`worker`/`origin` set and
+HLS volume (`hls_dev` / `hls_prod`). The worker has no host port.
 
 ### 3. Stop it
 
@@ -131,16 +135,18 @@ make clean         # stop everything and delete volumes (DB + deps)
 | `backend-dev` | `server/Dockerfile` → `development` | `127.0.0.1:8000` | `dev` | `bun --watch` |
 | `media-dev` | `bluenviron/mediamtx:1.23.0` | `127.0.0.1:1935` TCP (RTMP), `127.0.0.1:8890` UDP (SRT) | `dev` | Ingest + built-in HLS into `hls_dev`; API/metrics stay internal |
 | `origin-dev` | `origin/Dockerfile` | `127.0.0.1:8080` | `dev` | Bun HLS origin, bind-mounted source, reads `hls_dev` |
+| `worker-dev` | `worker/Dockerfile` → `development` | — | `dev` | Bun + FFmpeg, reads `hls_dev`/writes worker output, bind-mounted source |
 | `postgres` | `postgres:17-alpine` | `127.0.0.1:5432` | all | Named volume `postgres_data` |
 | `redis` | `redis:7-alpine` | `127.0.0.1:6379` | all | Password + AOF, volume `redis_data` |
 | `frontend-prod` | `client/Dockerfile` → `production` | `127.0.0.1:3001` | `prod` | Next standalone |
 | `backend-prod` | `server/Dockerfile` → `production` | `127.0.0.1:8001` | `prod` | Production deps only, scoped to `MEDIA_NODE_ID=media-prod` |
 | `media-prod` | `bluenviron/mediamtx:1.23.0` | `127.0.0.1:1936` TCP (RTMP), `127.0.0.1:8891` UDP (SRT) | `prod` | Read-only rootfs, `hls_prod` |
 | `origin-prod` | `origin/Dockerfile` | `127.0.0.1:8081` | `prod` | Read-only rootfs, `hls_prod` |
+| `worker-prod` | `worker/Dockerfile` → `production` | — | `prod` | Read-only rootfs, FFmpeg included, writes `hls_prod` |
 
 All host ports are bound to loopback only. Containers talk to each other over
-the Compose networks (`app-network` for frontend/backend/media, `data-network`
-for Postgres/Redis/origin). MediaMTX's RTSP (8554), API (9997), metrics (9998),
+the Compose networks (`app-network` for frontend/backend/media/worker, `data-network`
+for Postgres/Redis/origin/worker). MediaMTX's RTSP (8554), API (9997), metrics (9998),
 and HLS listener (8888) are never host-mapped; the origin is the only HLS
 listener viewers use. Dev and prod use different host ports, so both profiles
 can run side by side.
@@ -182,7 +188,7 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `REDIS_PORT` | no | `6379` | Host port for Redis |
 | `PUBLIC_INGEST_RTMP_URL` | no | `rtmp://localhost:1935` | Public dev RTMP base returned to creators |
 | `PUBLIC_INGEST_SRT_URL` | no | `srt://localhost:8890` | Public dev SRT base returned to creators |
-| `PUBLIC_HLS_BASE_URL` | no | `http://localhost:8080/hls` | Public dev HLS base; playback URLs append `/<sessionId>/index.m3u8` |
+| `PUBLIC_HLS_BASE_URL` | no | `http://localhost:8080/hls` | Public dev HLS base; playback URLs append `/<sessionId>/master.m3u8` (worker) or `/index.m3u8` (Phase 1 fallback) |
 | `PROD_PUBLIC_INGEST_RTMP_URL` | no | `rtmp://localhost:1936` | Public prod RTMP base |
 | `PROD_PUBLIC_INGEST_SRT_URL` | no | `srt://localhost:8891` | Public prod SRT base |
 | `PROD_PUBLIC_HLS_BASE_URL` | no | `http://localhost:8081/hls` | Public prod HLS base |
@@ -190,6 +196,13 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `RECONNECT_GRACE_MS` | no | `15000` | Time a live session waits in `ending` for an encoder reconnect before finalizing |
 | `OUTBOX_POLL_INTERVAL_MS` | no | `1000` | Outbox dispatcher poll interval |
 | `WORKER_LEASE_TTL_MS` | no | `15000` | Redis worker lease TTL refreshed by heartbeats |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | no | `ffmpeg` / `ffprobe` | Worker binaries inside the container |
+| `HLS_SEGMENT_DURATION_SECONDS` / `HLS_PLAYLIST_SIZE` / `HLS_RETENTION_SEGMENTS` | no | `2` / `30` / `10` | Worker segment length, live playlist window, and extra segments kept on disk |
+| `SWEEPER_INTERVAL_MS` / `ATTEMPT_RETENTION_MS` / `SESSION_RETENTION_MS` / `TEMP_FILE_MAX_AGE_MS` | no | `15000` / `300000` / `1800000` / `600000` | Worker output cleanup schedule and retention windows |
+| `MIN_FREE_DISK_BYTES` | no | `1073741824` | Worker disk watermark (1 GiB); triggers aggressive sweeps and gates new encoder runs |
+| `ENCODER_MAX_RESTARTS` / `ENCODER_RESTART_BACKOFF_MS` / `ENCODER_RESTART_MAX_BACKOFF_MS` / `HEALTHY_RUN_MS` | no | `5` / `1000` / `15000` / `60000` | FFmpeg supervisor restart/backoff policy |
+| `PROBE_TIMEOUT_MS` / `PROBE_ATTEMPTS` / `PLAYLIST_POLL_INTERVAL_MS` / `PROGRESS_LOG_INTERVAL_MS` | no | `10000` / `5` / `1000` / `10000` | Preflight and progress polling |
+| `CONSUMER_BLOCK_MS` / `RECLAIM_MIN_IDLE_MS` / `OUTPUT_TTL_SECONDS` | no | `5000` / `60000` / `604800` | Stream consumer blocking/reclaim and `hls:output:<sessionId>` TTL |
 | `CORS_ORIGINS` / `PROD_CORS_ORIGINS` | no | `http://localhost:3000` / `3001` | Origin allowlists for API + HLS origin |
 | `UID` | no | `1000` | Host user id for dev bind mounts |
 | `GID` | no | `1000` | Host group id for dev bind mounts |
@@ -202,9 +215,14 @@ Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
 `http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`),
 `RUN_RECONCILER=true`, and `RUN_OUTBOX_DISPATCHER=true`. The origin receives
 `REDIS_URL`, `HLS_ROOT=/hls`, and
-`CORS_ORIGINS`. The frontend receives `INTERNAL_API_URL` for
-container-to-container calls. Running the server outside Compose requires the
-additional variables listed in `server/.env.example` and `origin/.env.example`.
+`CORS_ORIGINS`. The worker receives `REDIS_URL`, `WORKER_API_URL`,
+`WORKER_HOOK_SECRET`, `WORKER_ID` (`worker-dev` / `worker-prod`),
+`HLS_ROOT=/hls`, `MEDIA_RTSP_BASE_URL` (`rtsp://media-dev:8554` or
+`rtsp://media-prod:8554`), and the tuning variables from `x-worker-tuning`.
+The frontend receives `INTERNAL_API_URL` for
+container-to-container calls. Running a service outside Compose requires the
+additional variables listed in `server/.env.example`, `origin/.env.example`,
+and `worker/.env.example`.
 
 > `NEXT_PUBLIC_*` variables are inlined at **build time**. Changing
 > `NEXT_PUBLIC_API_URL` or `PROD_NEXT_PUBLIC_API_URL` requires rebuilding the
@@ -261,7 +279,21 @@ Streaming_app/
 │   ├── test/                   # bun:test suites
 │   ├── Dockerfile
 │   └── package.json
-└── worker/                     # (planned) FFmpeg transcoder worker (Phase 2)
+└── worker/                     # FFmpeg transcoder worker (Phase 2)
+    ├── Dockerfile              # development / production stages (Bun + FFmpeg)
+    ├── docker-entrypoint.sh    # fixes /hls ownership, drops to bun
+    ├── docker-entrypoint.dev.sh# installs deps into the dev volume, drops to bun
+    ├── src/
+    │   ├── index.ts            # lifecycle, config, Redis consumers, sweeper, shutdown
+    │   ├── consumer.ts         # stream:jobs consumer group/pending reclaim
+    │   ├── job-runner.ts       # lease, probe, ladder, supervisor call, cleanup
+    │   ├── lease.ts            # worker API client + lease keeper/heartbeat
+    │   ├── bindings.ts         # session/output key validation + Lua bindings
+    │   ├── sweeper.ts          # retention, temp/orphan cleanup, disk watermark
+    │   ├── config.ts           # Zod env parsing
+    │   └── media/              # ffprobe, FFmpeg args/supervisor/progress, playlists, files
+    ├── test/                   # bun:test suites (including real FFmpeg integration)
+    └── package.json
 ```
 
 ---
@@ -273,6 +305,7 @@ Streaming_app/
 ```bash
 docker compose --profile dev logs -f frontend-dev
 docker compose --profile dev logs -f backend-dev
+docker compose --profile dev logs -f worker-dev
 ```
 
 ### Shells
@@ -280,30 +313,33 @@ docker compose --profile dev logs -f backend-dev
 ```bash
 docker compose --profile dev exec frontend-dev sh
 docker compose --profile dev exec backend-dev sh
+docker compose --profile dev exec worker-dev sh
 ```
 
 ### Hot reload
 
 - **Frontend:** source is bind-mounted at `/app`; Turbopack handles HMR.
 - **Backend:** `bun run --watch src/index.ts` restarts on file changes.
+- **Worker:** source is bind-mounted read-only at `/app`; `bun run --watch src/index.ts` restarts on changes.
 
 ### After changing `package.json` / `bun.lock`
 
-Neither dev image bakes dependencies in. Both entrypoints install them into
-the `frontend_modules` / `backend_modules` volumes and reinstall when
-`package.json` or `bun.lock` is newer than the last install. Restart the
-service to trigger it:
+None of the dev images bake dependencies in. Their entrypoints install them
+into the `frontend_modules` / `backend_modules` / `worker_modules` volumes and
+reinstall when `package.json` or `bun.lock` is newer than the last install.
+Restart the service to trigger it:
 
 ```bash
 docker compose --profile dev restart frontend-dev
 docker compose --profile dev restart backend-dev
+docker compose --profile dev restart worker-dev
 ```
 
 ### Rebuild after Dockerfile changes
 
 ```bash
-make dev        # rebuilds both dev images
-make prod       # rebuilds both prod images
+make dev        # rebuilds the dev images
+make prod       # rebuilds the prod images
 ```
 
 ### Run a service without Docker (optional)
@@ -312,10 +348,11 @@ make prod       # rebuilds both prod images
 cd client && bun install && bun run dev
 cd server && bun install && bun run dev
 cd origin && bun install && bun run dev
+cd worker && bun install && bun run start
 ```
 
 You will need Postgres/Redis running and `DATABASE_URL` / `REDIS_URL` (plus the
-media/origin variables in their `.env.example` files) exported. MediaMTX can
+media/origin/worker variables in their `.env.example` files) exported. MediaMTX can
 run from the pinned image:
 
 ```bash
@@ -338,7 +375,7 @@ consistent JSON shape.
 | `GET` | `/ready` | Readiness (checks Postgres) |
 | `POST` | `/api/streams` | Create/update the bootstrap channel's stream; returns `streamId`, `channelId`, `title`, `watchPath`, `createdAt` |
 | `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), active session, renditions |
-| `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or `{"status":"live","url":".../<sessionId>/index.m3u8","expiresAt":null}` |
+| `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or `{"status":"live","url":".../<sessionId>/master.m3u8","expiresAt":null}` when the worker output binding is active, otherwise `index.m3u8` |
 | `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (publish key validation, private-IP rules) |
 | `POST` | `/internal/workers/lease` | Acquire/renew an idempotent worker lease for a session/attempt; returns a fencing token |
 | `POST` | `/internal/workers/heartbeat` | Renew a worker lease; stale fencing tokens return `409 lease_lost` |
@@ -406,6 +443,26 @@ It consumes `stream:jobs` through consumer group `workers`, acquires a lease,
 heartbeats while doing simulated work, checks the Redis ingest binding without
 logging its value, releases the lease, and ACKs the stream entry.
 
+The real worker (`worker/`, Compose `worker-dev` / `worker-prod`) consumes the
+same stream and writes actual HLS:
+
+- Resolves the internal `live/<streamKey>` path from `hls:session:<sessionId>`
+  (never logged or persisted in payloads) and probes the RTSP source with
+  `ffprobe` before encoding.
+- Caps the ladder to the source resolution and frame rate (4 renditions max:
+  1080p60, 720p60, 480p30, 360p30; H.264 High + AAC-LC, fMP4 segments), rejects
+  audio-only sources, and synthesizes silent stereo audio for video-only ones.
+- Writes each encoder run to `/hls/<sessionId>/<run>/<variant>/` and atomically
+  publishes `/hls/<sessionId>/master.m3u8` referencing only ready variants.
+- Publishes `hls:output:<sessionId>` = `worker/<sessionId>/<run>` through a Lua
+  CAS against the current lease owner/attempt/fence after a fresh heartbeat
+  renewal; the origin serves worker paths only when that binding validates.
+- Restarts failed FFmpeg processes in a new run directory with bounded
+  exponential backoff, releases the lease and clears an owned output binding on
+  permanent failure, and uses a periodic sweeper to remove expired segments,
+  old runs, inactive session dirs, and stale temp files while enforcing
+  `MIN_FREE_DISK_BYTES`.
+
 ---
 
 ## Database and Redis
@@ -438,7 +495,8 @@ plus `ending_at` for reconnect grace), `outbox` (atomically written
 Session status moves `ingesting -> live` via the per-node reconciler, and
 `live|degraded -> ending -> live` resumes within the grace window or is
 finalized `offline|errored` after it; the Redis mapping is removed when a
-session finalizes.
+session finalizes. The worker output binding `hls:output:<sessionId>` is
+removed when the session has no active worker.
 
 ### Redis
 
@@ -448,6 +506,7 @@ docker compose --profile dev exec redis \
 ```
 
 Live Redis state: `hls:session:<sessionId>` (internal ingest path, TTL),
+`hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL),
 `reconciler:stream-sessions:<mediaNodeId>` (reconciler lock), `stream:jobs`
 (transcode command stream consumed by group `workers`), and
 `worker:lease:<sessionId>` / `worker:fence:<sessionId>` (worker ownership TTL
@@ -467,21 +526,29 @@ This deletes the database, Redis data, `node_modules`, and `.next` cache.
 
 ## How the dev images work
 
-Both dev images are intentionally small (around 175 MB). They ship the Bun
-runtime and an entrypoint, **not** `node_modules`. On startup each entrypoint:
+The dev images are intentionally small. They ship the Bun runtime and an
+entrypoint, **not** `node_modules`. On startup each entrypoint:
 
 1. Checks whether dependencies are already installed.
 2. Reinstalls into the mounted volume when it is empty or `package.json` /
    `bun.lock` is newer than the last install.
-3. Starts the dev server (`next dev` or `bun run --watch`).
+3. Starts the dev server (`next dev`, `bun run --watch`, or the worker's watch
+   process).
 
-Bun's download cache lives in the separate `frontend_bun_cache` and
-`backend_bun_cache` volumes, so reinstalls do not re-download packages after
-the first time. The volume directories are mode `0777` in the image, so any
-`UID`/`GID` passed by Compose can write to them.
+Bun's download cache lives in the separate `frontend_bun_cache`,
+`backend_bun_cache`, and `worker_bun_cache` volumes, so reinstalls do not
+re-download packages after the first time. The frontend/backend volumes are
+mode `0777` in the image so any `UID`/`GID` passed by Compose can write to
+them. The worker entrypoint runs briefly as root to take ownership of the
+shared `/hls` volume (MediaMTX writes there as root), then uses `su-exec` to
+drop to the unprivileged `bun` user before installing dependencies and starting
+the worker; the worker module/cache volumes are owned by `bun`.
 
 Production images are separate and only contain what they need
-(`.next/standalone` for the frontend, production dependencies for the backend).
+(`.next/standalone` for the frontend, production dependencies for the backend,
+and Bun + production dependencies + FFmpeg for the worker). The production
+worker's read-only rootfs still gets a writable `/hls` volume and `/tmp`
+tmpfs.
 
 ---
 
@@ -512,9 +579,17 @@ port, update the matching `PUBLIC_*`/`PROD_PUBLIC_*` URLs as well.
 - MediaMTX's first HLS playlist appears a couple of seconds after publish; the
   session flips to `live` when the path is available, so a very early origin
   request can briefly return 404.
-- The HLS volume is shared between `media-*` and `origin-*`. Switching profiles
-  or recreating only one of them can leave an old/orphaned path; restart both
-  together after `make clean` if needed.
+- Worker logs are in `docker compose --profile dev logs -f worker-dev` (use
+  `worker-prod` for prod). Check the source RTSP URL (`rtsp://media-dev:8554`),
+  `MEDIA_HOOK_SECRET`/`WORKER_HOOK_SECRET`, and Redis lease/output keys.
+  Playback uses `master.m3u8` once `hls:output:<sessionId>` is published;
+  otherwise it falls back to MediaMTX's `index.m3u8`.
+- The HLS volume is shared between `media-*`, `worker-*`, and `origin-*`.
+  Switching profiles or recreating only one of them can leave an old/orphaned
+  path; restart them together after `make clean` if needed.
+- If the worker cannot write `/hls`, check that the volume was created writable
+  and that the container entrypoint ran as root (it drops to `bun` before
+  starting the worker).
 
 ### Permission errors in `node_modules` or `.next`
 
@@ -574,13 +649,14 @@ version:
   through Redis and serving the shared HLS volume with CORS/range/cache rules.
   CDN in front in production. Segments never go through the API; the stream
   key never appears in playback URLs.
-- **FFmpeg worker (Phase 2)** — one supervised encoder per live session, reads
-  the stream over RTSP/SRT and writes the HLS ladder (fMP4, 2s segments) to
-  local disk on the same node as its origin.
+- **FFmpeg worker (`worker/`)** — one supervised encoder per live session,
+  reads the stream over RTSP with `ffprobe` preflight, writes the capped HLS
+  ladder (fMP4, 2s segments) into per-run directories on the same local disk as
+  its origin, publishes `hls:output:<sessionId>`, and sweeps old output.
 - **Postgres** — durable state (channels, streams, sessions, keys, webhooks,
   outbox).
 - **Redis** — live state, `stream:jobs` transcode command stream, worker
-  leases/fencing counters, presence, pub/sub.
+  leases/fencing counters, output bindings, presence, pub/sub.
 
 Two rules drive the design:
 
@@ -590,8 +666,8 @@ Two rules drive the design:
    New publishes/reconnects and new transcode jobs wait for the control plane.
    Phase 1 repairs lifecycle `ingesting -> live -> ending -> offline` through
    the reconciler + Redis lease, with a reconnect grace window and an
-   outbox-to-Redis-Streams `transcode.start` handoff; Phase 2 adds the real
-   FFmpeg worker and signed ingest hooks.
+   outbox-to-Redis-Streams `transcode.start` handoff. The Phase 2 FFmpeg worker
+   is implemented; signed ingest hooks remain.
 2. **Separate services by failure domain and scaling axis.** API is stateless,
    workers are CPU/GPU-bound, MediaMTX is network-bound, origin is
    disk/egress-bound. Worker and origin scale together as a media node because
@@ -621,7 +697,9 @@ every push, pull request, and manual dispatch:
 - **Server** — install, `bun run typecheck`, `bun test`, start the API with
   smoke-test env and check `/health`
 - **Origin** — install, `bun run typecheck`, `bun test`
-- **Docker** — build all three `production` images (no push)
+- **Worker** — install FFmpeg, install, `bun run typecheck`, `bun test`
+  (including real-FFmpeg integration tests)
+- **Docker** — build all four `production` images (no push)
 
 There is no registry push or deploy step yet; the Docker job only proves the
 Dockerfiles still build.
@@ -632,6 +710,7 @@ Run the same checks before pushing:
 cd client && bun run lint && bun run typecheck && bun run build
 cd server && bun run typecheck && bun test
 cd origin && bun run typecheck && bun test
+cd worker && bun run typecheck && bun test
 ```
 
 ---
@@ -668,8 +747,8 @@ cd origin && bun run typecheck && bun test
 
 **Phase 2 — transcode ladder and ABR**
 
-- [ ] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
-- [ ] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
+- [x] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
+- [x] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
 - [ ] Signed ingest hook shipper + webhook dedupe (distroless MediaMTX hook replacement)
 - [ ] Caddy/nginx origin option alongside/replacing the Bun origin for TLS/CDN features
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
@@ -720,12 +799,13 @@ Before exposing it publicly:
 - Put a reverse proxy with TLS in front of the API and origin; do not expose
   Postgres, Redis, MediaMTX's internal RTSP/API/metrics/HLS ports, or the raw
   origin unless the CDN needs it.
-- Use real secrets (all three: Postgres, Redis, Media hook) and Docker secrets
-  instead of plain env vars.
+- Use real secrets (all four: Postgres, Redis, media hook, worker hook) and
+  Docker secrets instead of plain env vars.
 - Remove host port mappings for Postgres and Redis; separate dev and prod
   databases/volumes.
-- Sweep old HLS files on the media/origin node (Phase 1 leaves ended-session
-  files on disk) and enforce disk watermarks before multi-tenant use.
+- Sweep old MediaMTX `/hls/live` files on the media/origin node (the worker
+  sweeper handles worker session dirs and enforces disk watermarks), and add
+  monitoring/cleanup for orphaned Phase 1 output.
 - Add backups, monitoring, and centralized log collection.
 
 See the code comments in `docker-compose.yml` and the Dockerfiles for the

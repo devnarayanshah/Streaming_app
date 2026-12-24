@@ -45,13 +45,13 @@ prod-fg:
 	$(COMPOSE) --profile prod up --build
 
 stop:
-	$(COMPOSE) --profile dev --profile prod stop frontend-dev backend-dev media-dev origin-dev frontend-prod backend-prod media-prod origin-prod
+	$(COMPOSE) --profile dev --profile prod stop frontend-dev backend-dev media-dev origin-dev worker-dev frontend-prod backend-prod media-prod origin-prod worker-prod
 
 dev-down:
-	$(COMPOSE) --profile dev rm -sf frontend-dev backend-dev media-dev origin-dev
+	$(COMPOSE) --profile dev rm -sf frontend-dev backend-dev media-dev origin-dev worker-dev
 
 prod-down:
-	$(COMPOSE) --profile prod rm -sf frontend-prod backend-prod media-prod origin-prod
+	$(COMPOSE) --profile prod rm -sf frontend-prod backend-prod media-prod origin-prod worker-prod
 
 down:
 	$(COMPOSE) --profile dev --profile prod down

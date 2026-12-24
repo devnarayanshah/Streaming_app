@@ -33,4 +33,20 @@ describe("playback", () => {
     expect(resolvePlayback(base, { id: sessionId, status: "live" })).toEqual(expected);
     expect(resolvePlayback(base, { id: sessionId, status: "degraded" })).toEqual(expected);
   });
+
+  test("uses the worker master playlist once worker output is published", () => {
+    expect(buildPlaybackUrl(base, sessionId, "worker")).toBe(
+      `${base}/${sessionId}/master.m3u8`,
+    );
+    expect(
+      resolvePlayback(base, { id: sessionId, status: "live" }, { workerOutput: true }),
+    ).toEqual({
+      status: "live",
+      url: `${base}/${sessionId}/master.m3u8`,
+      expiresAt: null,
+    });
+    expect(
+      resolvePlayback(base, { id: sessionId, status: "ending" }, { workerOutput: true }),
+    ).toEqual({ status: "offline" });
+  });
 });

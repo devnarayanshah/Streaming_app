@@ -16,6 +16,31 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+x-worker-tuning: &worker-tuning
+  HLS_ROOT: /hls
+  FFMPEG_PATH: ${FFMPEG_PATH:-ffmpeg}
+  FFPROBE_PATH: ${FFPROBE_PATH:-ffprobe}
+  WORKER_LEASE_TTL_MS: ${WORKER_LEASE_TTL_MS:-15000}
+  HLS_SEGMENT_DURATION_SECONDS: ${HLS_SEGMENT_DURATION_SECONDS:-2}
+  HLS_PLAYLIST_SIZE: ${HLS_PLAYLIST_SIZE:-30}
+  HLS_RETENTION_SEGMENTS: ${HLS_RETENTION_SEGMENTS:-10}
+  SWEEPER_INTERVAL_MS: ${SWEEPER_INTERVAL_MS:-15000}
+  ATTEMPT_RETENTION_MS: ${ATTEMPT_RETENTION_MS:-300000}
+  SESSION_RETENTION_MS: ${SESSION_RETENTION_MS:-1800000}
+  TEMP_FILE_MAX_AGE_MS: ${TEMP_FILE_MAX_AGE_MS:-600000}
+  MIN_FREE_DISK_BYTES: ${MIN_FREE_DISK_BYTES:-1073741824}
+  ENCODER_MAX_RESTARTS: ${ENCODER_MAX_RESTARTS:-5}
+  ENCODER_RESTART_BACKOFF_MS: ${ENCODER_RESTART_BACKOFF_MS:-1000}
+  ENCODER_RESTART_MAX_BACKOFF_MS: ${ENCODER_RESTART_MAX_BACKOFF_MS:-15000}
+  PROBE_TIMEOUT_MS: ${PROBE_TIMEOUT_MS:-10000}
+  PROBE_ATTEMPTS: ${PROBE_ATTEMPTS:-5}
+  PLAYLIST_POLL_INTERVAL_MS: ${PLAYLIST_POLL_INTERVAL_MS:-1000}
+  PROGRESS_LOG_INTERVAL_MS: ${PROGRESS_LOG_INTERVAL_MS:-10000}
+  HEALTHY_RUN_MS: ${HEALTHY_RUN_MS:-60000}
+  CONSUMER_BLOCK_MS: ${CONSUMER_BLOCK_MS:-5000}
+  RECLAIM_MIN_IDLE_MS: ${RECLAIM_MIN_IDLE_MS:-60000}
+  OUTPUT_TTL_SECONDS: ${OUTPUT_TTL_SECONDS:-604800}
+
 services:
   frontend-dev:
     profiles: ["dev"]
@@ -184,6 +209,44 @@ services:
       retries: 5
       start_period: 15s
     mem_limit: 256m
+    logging: *default-logging
+
+  worker-dev:
+    profiles: ["dev"]
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+      target: development
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *worker-tuning
+      NODE_ENV: development
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      WORKER_API_URL: http://backend-dev:8000
+      WORKER_HOOK_SECRET: ${WORKER_HOOK_SECRET:?WORKER_HOOK_SECRET is required}
+      WORKER_ID: worker-dev
+      MEDIA_RTSP_BASE_URL: rtsp://media-dev:8554
+    volumes:
+      - type: bind
+        source: ./worker
+        target: /app
+        read_only: true
+      - worker_modules:/app/node_modules
+      - worker_bun_cache:/home/bun/.bun/install/cache
+      - hls_dev:/hls
+    depends_on:
+      backend-dev:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      media-dev:
+        condition: service_started
+    networks:
+      - app-network
+      - data-network
+    mem_limit: 2g
     logging: *default-logging
 
   frontend-prod:
@@ -358,6 +421,43 @@ services:
     mem_limit: 256m
     logging: *default-logging
 
+  worker-prod:
+    profiles: ["prod"]
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+      target: production
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *worker-tuning
+      NODE_ENV: production
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      WORKER_API_URL: http://backend-prod:8000
+      WORKER_HOOK_SECRET: ${WORKER_HOOK_SECRET:?WORKER_HOOK_SECRET is required}
+      WORKER_ID: worker-prod
+      MEDIA_RTSP_BASE_URL: rtsp://media-prod:8554
+    volumes:
+      - hls_prod:/hls
+    depends_on:
+      backend-prod:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      media-prod:
+        condition: service_started
+    networks:
+      - app-network
+      - data-network
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    mem_limit: 2g
+    logging: *default-logging
+
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
@@ -420,6 +520,8 @@ volumes:
   frontend_bun_cache:
   backend_modules:
   backend_bun_cache:
+  worker_modules:
+  worker_bun_cache:
   frontend_cache:
   postgres_data:
   redis_data:

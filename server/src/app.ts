@@ -4,6 +4,7 @@ import type { Config } from "./config/env";
 import type { Db } from "./db/client";
 import { errorBody } from "./http/errors";
 import { ingestRoutes } from "./ingest/routes";
+import type { MediaOutputStore } from "./media/output-store";
 import type { MediaStore } from "./media/store";
 import { playbackRoutes } from "./playback/routes";
 import { streamRoutes } from "./streams/routes";
@@ -21,11 +22,13 @@ export function buildApp({
   db,
   config,
   mediaStore,
+  mediaOutputStore,
   workerLeaseStore,
 }: {
   db: Db;
   config: Config;
   mediaStore: MediaStore;
+  mediaOutputStore?: MediaOutputStore;
   workerLeaseStore: WorkerLeaseStore;
 }) {
   const workerService = createWorkerLeaseService(
@@ -80,7 +83,7 @@ export function buildApp({
     })
     .use(systemRoutes({ db }))
     .use(streamRoutes({ db }))
-    .use(playbackRoutes({ db, config }))
+    .use(playbackRoutes({ db, config, mediaOutputStore }))
     .use(ingestRoutes({ db, config, mediaStore }))
     .use(workerRoutes({ config, service: workerService }));
 }

@@ -1,8 +1,11 @@
 import type Redis from "ioredis";
 import type { OriginConfig } from "./config";
 import { createHandler } from "./handler";
-import { sessionMediaKey } from "./hls";
-import { createCachedMediaPathLookup } from "./mapping";
+import { sessionMediaKey, sessionOutputKey } from "./hls";
+import {
+  createCachedMediaPathLookup,
+  createCachedOutputPathLookup,
+} from "./mapping";
 
 export function startServer({ config, redis }: { config: OriginConfig; redis: Redis }) {
   const getMediaPath = createCachedMediaPathLookup({
@@ -19,10 +22,25 @@ export function startServer({ config, redis }: { config: OriginConfig; redis: Re
     log: (message, meta) => console.error(message, meta ?? {}),
   });
 
+  const getOutputPath = createCachedOutputPathLookup({
+    async lookup(sessionId) {
+      try {
+        return await redis.get(sessionOutputKey(sessionId));
+      } catch (error) {
+        console.error("hls output lookup failed", {
+          name: error instanceof Error ? error.name : "unknown",
+        });
+        throw error;
+      }
+    },
+    log: (message, meta) => console.error(message, meta ?? {}),
+  });
+
   const handler = createHandler({
     hlsRoot: config.hlsRoot,
     corsOrigins: config.corsOrigins,
     getMediaPath,
+    getOutputPath,
   });
 
   return Bun.serve({

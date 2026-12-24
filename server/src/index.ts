@@ -4,6 +4,7 @@ import { createDb } from "./db/client";
 import { startReconciler, type ReconcilerHandle } from "./ingest/reconciler";
 import { createMediaApi } from "./media/client";
 import { RedisReconcilerLock } from "./media/lock";
+import { RedisMediaOutputStore } from "./media/redis-output-store";
 import { RedisMediaStore } from "./media/redis-store";
 import { startOutboxDispatcher, type OutboxDispatcherHandle } from "./outbox/dispatcher";
 import { DrizzleOutboxStore } from "./outbox/drizzle-store";
@@ -15,10 +16,17 @@ const config = loadConfig();
 const { db, client } = createDb(config.databaseUrl);
 const redis = createRedis(config.redisUrl);
 const mediaStore = new RedisMediaStore(redis);
+const mediaOutputStore = new RedisMediaOutputStore(redis);
 const mediaApi = createMediaApi(config.mediaApiUrl);
 const workerLeaseStore = new RedisWorkerLeaseStore(redis);
 
-const app = buildApp({ db, config, mediaStore, workerLeaseStore }).listen({
+const app = buildApp({
+  db,
+  config,
+  mediaStore,
+  mediaOutputStore,
+  workerLeaseStore,
+}).listen({
   port: config.port,
   hostname: config.host,
 });
@@ -32,6 +40,7 @@ const reconciler: ReconcilerHandle | null = config.runReconciler
       db,
       nodeId: config.mediaNodeId,
       mediaStore,
+      mediaOutputStore,
       mediaApi,
       lock: new RedisReconcilerLock(redis, `reconciler:stream-sessions:${config.mediaNodeId}`),
       intervalMs: config.reconcilerIntervalMs,

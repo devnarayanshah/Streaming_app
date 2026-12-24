@@ -141,4 +141,34 @@ describe("worker lease service renew and release", () => {
       message: "Worker lease is no longer held",
     });
   });
+
+  test("heartbeats signal finalized sessions and mismatched attempts without renewing", async () => {
+    for (const status of ["offline", "errored"] as const) {
+      const leaseStore = new FakeLeaseStore();
+      const service = createWorkerLeaseService({
+        findSession: async () => ({ id: sessionId, status, attempt: 1 }),
+        leaseStore,
+        leaseTtlMs: 15_000,
+      });
+      expect(await service.renew(token)).toMatchObject({
+        ok: false,
+        status: 409,
+        code: "session_not_active",
+      });
+      expect(leaseStore.renewCalls).toHaveLength(0);
+    }
+
+    const leaseStore = new FakeLeaseStore();
+    const service = createWorkerLeaseService({
+      findSession: async () => ({ id: sessionId, status: "live", attempt: 2 }),
+      leaseStore,
+      leaseTtlMs: 15_000,
+    });
+    expect(await service.renew(token)).toMatchObject({
+      ok: false,
+      status: 409,
+      code: "attempt_mismatch",
+    });
+    expect(leaseStore.renewCalls).toHaveLength(0);
+  });
 });

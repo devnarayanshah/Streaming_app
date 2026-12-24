@@ -1,4 +1,4 @@
-import { validateMediaPath } from "./hls";
+import { validateMediaPath, validateWorkerOutputPath } from "./hls";
 
 export type MediaPathLookup = (sessionId: string) => Promise<string | null>;
 
@@ -19,13 +19,16 @@ type CacheEntry = {
 // still checks it so ended sessions stop immediately. If Redis is temporarily
 // unreachable, viewers already watching continue with the last valid mapping
 // for a bounded stale window instead of getting 503s mid-stream.
-export function createCachedMediaPathLookup({
-  lookup,
-  staleTtlMs = 5 * 60 * 1000,
-  maxEntries = 4096,
-  now = Date.now,
-  log = () => {},
-}: CachedLookupOptions): MediaPathLookup {
+function createCachedLookup(
+  {
+    lookup,
+    staleTtlMs = 5 * 60 * 1000,
+    maxEntries = 4096,
+    now = Date.now,
+    log = () => {},
+  }: CachedLookupOptions,
+  validate: (sessionId: string, value: string | null) => string | null,
+): MediaPathLookup {
   const cache = new Map<string, CacheEntry>();
 
   const remember = (sessionId: string, path: string) => {
@@ -39,7 +42,7 @@ export function createCachedMediaPathLookup({
   return async (sessionId) => {
     try {
       const path = await lookup(sessionId);
-      const valid = validateMediaPath(path);
+      const valid = validate(sessionId, path);
       if (valid === null) {
         cache.delete(sessionId);
         return null;
@@ -55,4 +58,14 @@ export function createCachedMediaPathLookup({
       throw error;
     }
   };
+}
+
+export function createCachedMediaPathLookup(options: CachedLookupOptions): MediaPathLookup {
+  return createCachedLookup(options, (_sessionId, value) => validateMediaPath(value));
+}
+
+export function createCachedOutputPathLookup(options: CachedLookupOptions): MediaPathLookup {
+  return createCachedLookup(options, (sessionId, value) =>
+    validateWorkerOutputPath(sessionId, value) ? value : null,
+  );
 }

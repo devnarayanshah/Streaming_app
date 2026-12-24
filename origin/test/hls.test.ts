@@ -6,7 +6,9 @@ import {
   parseHlsRequest,
   parseRangeHeader,
   resolveHlsFilePath,
+  resolveWorkerHlsFilePath,
   validateMediaPath,
+  validateWorkerOutputPath,
 } from "../src/hls";
 
 const sessionId = "33333333-3333-4333-8333-333333333333";
@@ -24,11 +26,29 @@ describe("parseHlsRequest", () => {
     });
   });
 
+  test("parses worker master and nested attempt playlist paths", () => {
+    expect(parseHlsRequest(`/hls/${sessionId}/master.m3u8`)).toEqual({
+      sessionId,
+      file: "master.m3u8",
+    });
+    expect(parseHlsRequest(`/hls/${sessionId}/2/0/index.m3u8`)).toEqual({
+      sessionId,
+      file: "2/0/index.m3u8",
+    });
+    expect(parseHlsRequest(`/hls/${sessionId}/2/0/seg_000001.m4s`)).toEqual({
+      sessionId,
+      file: "2/0/seg_000001.m4s",
+    });
+  });
+
   test("rejects wrong namespaces, invalid UUIDs, and unsafe file names", () => {
     expect(parseHlsRequest(`/other/${sessionId}/index.m3u8`)).toBeNull();
     expect(parseHlsRequest(`/hls/not-a-uuid/index.m3u8`)).toBeNull();
     expect(parseHlsRequest(`/hls/${sessionId}/../index.m3u8`)).toBeNull();
     expect(parseHlsRequest(`/hls/${sessionId}/index.m3u8/extra`)).toBeNull();
+    expect(parseHlsRequest(`/hls/${sessionId}/0/0/index.m3u8`)).toBeNull();
+    expect(parseHlsRequest(`/hls/${sessionId}/1/0/../../index.m3u8`)).toBeNull();
+    expect(parseHlsRequest(`/hls/${sessionId}/1/0/notes.txt`)).toBeNull();
     expect(parseHlsRequest(`/hls/${sessionId}/.env`)).toBeNull();
     expect(parseHlsRequest(`/hls/${sessionId}/notes.txt`)).toBeNull();
     expect(parseHlsRequest(`/hls/${sessionId}/..%2findex.m3u8`)).toBeNull();
@@ -58,11 +78,36 @@ describe("file and media path validation", () => {
     expect(validateMediaPath(null)).toBeNull();
   });
 
+  test("validates worker output bindings", () => {
+    expect(validateWorkerOutputPath(sessionId, `worker/${sessionId}/1`)).toEqual({
+      sessionId,
+      run: 1,
+    });
+    expect(validateWorkerOutputPath(sessionId, `worker/${sessionId}/0`)).toBeNull();
+    expect(validateWorkerOutputPath(sessionId, `worker/${sessionId}/../1`)).toBeNull();
+    expect(
+      validateWorkerOutputPath(
+        sessionId,
+        "worker/44444444-4444-4444-8444-444444444444/1",
+      ),
+    ).toBeNull();
+    expect(validateWorkerOutputPath(sessionId, mediaPath)).toBeNull();
+  });
+
   test("resolves files under the HLS root only", () => {
     const resolved = resolveHlsFilePath("/hls", mediaPath, "index.m3u8");
     expect(resolved).toBe(`/hls/${mediaPath}/index.m3u8`);
     expect(resolveHlsFilePath("/hls", "../etc", "passwd")).toBeNull();
     expect(resolveHlsFilePath("/hls", mediaPath, "../index.m3u8")).toBeNull();
+
+    expect(resolveWorkerHlsFilePath("/hls", sessionId, "master.m3u8")).toBe(
+      `/hls/${sessionId}/master.m3u8`,
+    );
+    expect(resolveWorkerHlsFilePath("/hls", sessionId, "1/0/index.m3u8")).toBe(
+      `/hls/${sessionId}/1/0/index.m3u8`,
+    );
+    expect(resolveWorkerHlsFilePath("/hls", sessionId, "../live/x.m3u8")).toBeNull();
+    expect(resolveWorkerHlsFilePath("/hls", "../etc", "index.m3u8")).toBeNull();
   });
 });
 
@@ -74,6 +119,12 @@ describe("response helpers", () => {
     expect(contentTypeFor("seg.ts")).toBe("video/mp2t");
     expect(cacheControlFor("index.m3u8")).toBe("no-cache, no-store, must-revalidate");
     expect(cacheControlFor("seg.mp4")).toBe("public, max-age=300");
+    expect(cacheControlFor("1/0/index.m3u8", { workerOutput: true })).toBe(
+      "no-cache, no-store, must-revalidate",
+    );
+    expect(cacheControlFor("seg.mp4", { workerOutput: true })).toBe(
+      "public, max-age=31536000, immutable",
+    );
   });
 });
 

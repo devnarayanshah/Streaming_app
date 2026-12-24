@@ -3,6 +3,7 @@ import type { StreamSessionStatus } from "../db/schema";
 import type { Db } from "../db/client";
 import type { ReconcilerLock } from "../media/lock";
 import type { MediaApi } from "../media/client";
+import type { MediaOutputStore } from "../media/output-store";
 import type { MediaStore } from "../media/store";
 import {
   finalizeSession,
@@ -88,6 +89,7 @@ export type ReconcileDeps = {
   db: Db;
   nodeId: string;
   mediaStore: MediaStore;
+  mediaOutputStore?: MediaOutputStore;
   mediaApi: MediaApi;
   now?: () => Date;
   reconnectGraceMs?: number;
@@ -163,6 +165,16 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
             name: error instanceof Error ? error.name : "unknown",
           });
         }
+        if (deps.mediaOutputStore) {
+          try {
+            await deps.mediaOutputStore.deleteSessionOutputPath(session.id);
+          } catch (error) {
+            deps.log?.("failed to delete media output binding", {
+              sessionId: session.id,
+              name: error instanceof Error ? error.name : "unknown",
+            });
+          }
+        }
       }
     }
   }
@@ -178,6 +190,7 @@ export function startReconciler({
   db,
   nodeId,
   mediaStore,
+  mediaOutputStore,
   mediaApi,
   lock,
   intervalMs,
@@ -188,6 +201,7 @@ export function startReconciler({
   db: Db;
   nodeId: string;
   mediaStore: MediaStore;
+  mediaOutputStore?: MediaOutputStore;
   mediaApi: MediaApi;
   lock: ReconcilerLock;
   intervalMs: number;
@@ -218,6 +232,7 @@ export function startReconciler({
           db,
           nodeId,
           mediaStore,
+          mediaOutputStore,
           mediaApi,
           now,
           reconnectGraceMs,

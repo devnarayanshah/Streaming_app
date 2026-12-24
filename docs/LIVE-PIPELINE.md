@@ -9,27 +9,32 @@ Stack roles:
 
 - **Next.js (`client/`)** — the web app and the video player (`hls.js`).
 - **Elysia (`server/`)** — control-plane API: streams, stream keys, lifecycle
-  (including reconnect grace and the outbox -> `stream:jobs` dispatcher),
-  playback info, and the worker lease/fencing hooks. Not in the media path.
+  (including reconnect grace, the outbox -> `stream:jobs` dispatcher, playback
+  source selection, and output-binding cleanup), and worker lease/fencing
+  hooks. Not in the media path.
 - **MediaMTX (`media/`)** — ingest server: accepts RTMP/SRT, terminates the
   publisher connection, calls the API auth hook, writes built-in fMP4 HLS in
-  Phase 1, and exposes the internal API/metrics used by the reconciler.
-- **FFmpeg worker (`worker/`, Phase 2)** — transcodes each live session into an
-  HLS ladder. Co-located with the origin on the same node/disk.
-- **Origin (`origin/`)** — Bun service in Phase 1: resolves
-  `/hls/<sessionId>/...` through Redis and serves files from the shared HLS
-  volume with CORS, HEAD/range, and cache headers. nginx/Caddy can replace or
+  Phase 1, and exposes internal API/metrics/RTSP used by the reconciler and
+  worker.
+- **FFmpeg worker (`worker/`)** — consumes transcode jobs, preflights each live
+  session, transcodes it into a capped HLS ladder, publishes the master/output
+  binding, and sweeps old output. Co-located with the origin on the same
+  node/disk.
+- **Origin (`origin/`)** — Bun service: resolves `/hls/<sessionId>/...`
+  through Redis and serves files from the shared HLS volume with CORS,
+  HEAD/range, path validation, and cache headers. nginx/Caddy can replace or
   front it later. CDN in front in production.
 
-**Phase split:** Phase 1 uses MediaMTX's built-in HLS output as a
-source-quality passthrough (H.264/AAC from OBS, no transcode). Phase 2 adds the
-worker ladder and switches playback to the worker-generated manifests. Do not
-run both HLS outputs on the same path; give them separate session paths during
-the transition. **Never expose MediaMTX's HLS URL directly if its path contains
-the stream key** — viewers would see the ingest credential. Phase 1 already
-puts the `origin/` service in front: viewers request
-`/hls/<sessionId>/index.m3u8`, the origin looks up the internal
-`live/<key>` path in Redis, and the key never leaves the private network.
+**Phase split:** MediaMTX's built-in HLS output remains the source-quality
+passthrough (H.264/AAC from OBS, no transcode) at `/hls/live/<stream_key>/`.
+The worker writes its ladder under a session-scoped path,
+`/hls/<sessionId>/<run>/<variant>/...`, with a generated `master.m3u8`. The
+origin serves worker output once `hls:output:<sessionId>` binds a valid run,
+otherwise it serves the Phase 1 `index.m3u8` lookup. **Never expose MediaMTX's
+HLS URL directly if its path contains the stream key** — viewers would see the
+ingest credential. Viewers request only `/hls/<sessionId>/...`; the origin
+resolves the internal `live/<key>` path in Redis, and the key never leaves the
+private network.
 
 ## Protocols
 
@@ -64,8 +69,11 @@ network and never open unauthenticated reads to the public.
 - **Preflight:** the worker runs `ffprobe` before encoding: video/audio stream
   presence, codec, pixel format/bit depth, resolution, rotation, fps, audio
   channels/layout, and HDR metadata. It builds the FFmpeg args from that, caps
-  the ladder, and rejects unsupported input with a clear error. Audio-only or
-  video-only sources are rejected in the first version (define support later).
+  the ladder, and rejects unsupported input with a clear error. It rejects
+  audio-only input, HDR metadata, anything above 8-bit, and interlaced input;
+  rotated sources are normalized to display dimensions. Video-only sources are
+  supported by synthesizing silent stereo AAC (`anullsrc`) so every rendition
+  still has an audio stream.
 - **Sync:** `aresample=async=1:first_pts=0` on audio and constant-frame-rate
   output. Never rely on source timestamps alone for multi-hour streams.
 
@@ -83,8 +91,11 @@ If the source is 720p30, the ladder stops at 720p30 and below.
 ## FFmpeg reference command
 
 Example for a 1080p60 source with three renditions (1080p60, 720p60, 480p30).
-This is tested for syntax but still a starting point to benchmark, not a magic
-incantation.
+This is tested for syntax but is still a starting point to benchmark, not a
+magic incantation. The implemented worker builds equivalent args from the probe
+result in `worker/src/media/ffmpeg-args.ts`, using a numbered run directory
+`<run>/<variant>/` and adding `-rtsp_transport tcp -timeout` (the RTSP I/O
+timeout) for RTSP reads.
 
 ```bash
 ffmpeg -hide_banner -loglevel warning -nostats \
@@ -118,9 +129,9 @@ ffmpeg -hide_banner -loglevel warning -nostats \
   -hls_flags independent_segments+temp_file \
   -hls_segment_type fmp4 \
   -hls_fmp4_init_filename init.mp4 \
-  -hls_segment_filename "/hls/$SESSION/$ATTEMPT/%v/seg_%06d.m4s" \
+  -hls_segment_filename "/hls/$SESSION/$RUN/%v/seg_%06d.m4s" \
   -var_stream_map "v:0,a:0 v:1,a:1 v:2,a:2" \
-  /hls/$SESSION/$ATTEMPT/%v/index.m3u8
+  /hls/$SESSION/$RUN/%v/index.m3u8
 ```
 
 Notes:
@@ -146,10 +157,9 @@ Notes:
 - **No `delete_segments`:** it deletes segments the moment they leave the
   playlist, so in-flight viewers and CDN fills can hit 404s. A worker sweeper
   removes segments older than the playlist window plus a retention margin.
-- **Init filename:** with `var_stream_map`, FFmpeg suffixes the init file per
-  variant (`init_0.mp4`, `init_1.mp4`, ...) even if `init.mp4` is requested.
-  Read the generated variant playlists with `ffprobe`/parser; do not hardcode
-  `init.mp4`.
+- **Init filename:** with `var_stream_map`, FFmpeg may suffix the init file per
+  variant even if `init.mp4` is requested. Read the generated variant playlists
+  with `ffprobe`/parser; do not hardcode the init filename.
 - **Master playlist:** do not rely on `-master_pl_name` in production. FFmpeg
   writes it immediately (before variants are playable) and omits `FRAME-RATE`.
   The worker generates `/hls/$SESSION/master.m3u8` atomically with `BANDWIDTH`,
@@ -181,26 +191,35 @@ Notes:
   is the only public surface and maps `/hls/<session_id>/<file>` to that
   directory. On end, the Redis mapping is deleted so the session returns 404,
   even though MediaMTX leaves root-owned files behind on the volume until a
-  sweeper removes them. New sessions use a new session ID; MediaMTX overwrites
-  playlists and writes new hash-prefixed init files, so old files cannot corrupt
-  a new stream.
-- **Phase 2 (worker output):** session directory is unique per
-  `stream_session`, e.g. `/hls/<session_id>/master.m3u8`. Never reuse paths
-  across sessions; it makes CDN caching and cleanup safe.
-- **Attempt directory per FFmpeg run:** FFmpeg is not resumed; a restart is a
-  new encoding run. Write to `/hls/<session_id>/<attempt>/<variant>/...` and
-  atomically swap the session master to the new attempt's variant playlists.
-  Overwriting `index.m3u8` in place on restart resets media sequence/segments
-  under existing viewers and causes stalls/404s. Players will rebuffer briefly
-  across an attempt switch. Existing hls.js sessions keep polling the old
-  variant playlist until they hit an error/stall; the player must detect a
-  stalled attempt and reload playback info/master (or use an appended
-  `EXT-X-DISCONTINUITY` scheme) to move to the new attempt.
+  separate cleanup removes them. New sessions use a new session ID; MediaMTX
+  overwrites playlists and writes new hash-prefixed init files, so old files
+  cannot corrupt a new stream. The worker sweeper does not touch the Phase 1
+  `/hls/live` tree.
+- **Phase 2 (worker output, implemented):** session directory is unique per
+  `stream_session`; the worker writes `/hls/<session_id>/master.m3u8`
+  referencing `<run>/<variant>/index.m3u8`. Run directories are numbered from
+  `1` (up to `999999`), and each variant directory holds `index.m3u8`,
+  `init.mp4`, and `seg_%06d.m4s`. Never reuse paths across sessions; it makes
+  CDN caching and cleanup safe.
+- **Run directory per FFmpeg run:** FFmpeg is not resumed; a restart is a new
+  encoding run. The worker writes to `/hls/<session_id>/<run>/<variant>/...`,
+  waits until variant playlists/init/segments are playable, renews its lease,
+  atomically writes the session master, and then publishes
+  `hls:output:<session_id> = worker/<session_id>/<run>` via a Lua CAS against
+  the current lease owner/attempt/fence. Overwriting `index.m3u8` in place on
+  restart resets media sequence/segments under existing viewers and causes
+  stalls/404s. Players will rebuffer briefly across a run switch. Existing
+  hls.js sessions keep polling the old variant playlist until they hit an
+  error/stall; the player must detect a stalled run and reload playback
+  info/master to move to the new run. If an encoder fails permanently, the
+  worker releases the lease and deletes the output binding only if it still
+  owns that exact `worker/<session_id>/<run>` value.
 - Write files atomically (temp + rename). A viewer must never see a truncated
   playlist.
 - Master playlist must include `BANDWIDTH`, `RESOLUTION`, `FRAME-RATE`, and
   `CODECS` for each variant so the player can pick sensibly. Add `AVERAGE-BANDWIDTH`
-  when measured/known.
+  when measured/known. The worker includes both and lists only variants whose
+  playlist/init/segments are ready.
 - `#EXT-X-INDEPENDENT-SEGMENTS` in the playlist; clean segment boundaries;
   `#EXT-X-MAP` points at the variant's init file.
 - Live playlist window: ~30 segments (60s at 2s segments). Keep a few extra
@@ -209,16 +228,25 @@ Notes:
   and removes the whole session directory after a retention delay when ended.
 - Start viewers at the live edge: `liveSyncDurationCount` 2–3 segments. Two
   gives lower latency; three is safer on shaky networks.
-- Sweeper must also remove orphaned attempt directories after worker crashes.
+- Sweeper (implemented in `worker/src/sweeper.ts`) scans active sessions from
+  `hls:session:*`, `hls:output:*`, and `worker:lease:*`, removes old runs,
+  segments past playlist window + retention, stale temp files, and inactive
+  session directories; when free disk drops below `MIN_FREE_DISK_BYTES` it runs
+  an aggressive sweep and `ensureDiskSpace` gates new encoder runs.
 
 ## Origin and CDN
 
-Implemented Phase 1 origin (`origin/`) behavior:
+Implemented origin (`origin/`) behavior:
 
-- Resolve `/hls/<sessionId>/<file>` from Redis (`hls:session:<sessionId>`).
-  Validate the session ID is a UUID and the requested file is a safe relative
-  path (no traversal, no dotfiles); return 404 for unknown/ended sessions and
-  bad paths.
+- Resolve `/hls/<sessionId>/...` from Redis. First check
+  `hls:output:<sessionId>`: when it validates as `worker/<sessionId>/<run>`,
+  serve the worker path `/hls/<sessionId>/<run>/<variant>/<file>` (master
+  `master.m3u8` or a worker variant path). Otherwise fall back to
+  `hls:session:<sessionId>` and serve the Phase 1 flat file from
+  `/<mediaPath>/<file>`. Validate the session ID is a UUID, the run/variant
+  segments are safe numeric directories, and file names are safe with allowed
+  media extensions (no traversal, no dotfiles); return 404 for unknown/ended
+  sessions and bad paths.
 - `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`; `video/mp4` for
   `.m4s`/`.mp4`; `video/iso.segment` is acceptable for segment files.
 - Only `GET`, `HEAD`, `OPTIONS`; no autoindex, no directory listing; serve
@@ -228,16 +256,16 @@ Implemented Phase 1 origin (`origin/`) behavior:
   `Range` header. Reject/omit CORS for unknown origins and avoid wildcard
   origins if signed cookies are added later.
 - Ranges: single byte range (`206` with `Content-Range`, `Accept-Ranges`),
-  which players use for init/segment requests.
-- Caching: Phase 1 sends `no-store` for playlists/errors and
-  `public, max-age=300` for segments because MediaMTX's paths/playlists are
-  reused across sessions. Phase 2 worker output is session/attempt-scoped and
-  can move to `public, max-age=31536000, immutable`.
-- Redis outage resilience: the origin checks Redis on every request while it
-  is healthy, but if Redis is unreachable it keeps serving a previously valid
-  mapping from a bounded in-memory cache (default stale window 5 minutes).
-  Ended sessions still stop immediately once Redis is reachable, and sessions
-  never seen before still fail with 503.
+  which players use for init/segment requests; malformed ranges return 416.
+- Caching: playlists send `no-cache, no-store, must-revalidate` and errors send
+  `no-store`. Worker output segments/init files are session/run-scoped and sent
+  with `public, max-age=31536000, immutable`. Phase 1 MediaMTX segments stay
+  `public, max-age=300` because those paths are reused across sessions.
+- Redis outage resilience: the origin checks Redis on every request while it is
+  healthy, but if Redis is unreachable it keeps serving previously valid
+  session and output mappings from bounded in-memory caches (stale window 5
+  minutes). Ended sessions still stop immediately once Redis is reachable, and
+  sessions never seen before still fail with 503.
 - In production, origin is not public: CDN pulls from it, with signed
   cookies/URLs for private streams. Prefer signed cookies (or configure the CDN
   to exclude a query token from the cache key) so segments stay cacheable and
@@ -284,6 +312,37 @@ const hls = new Hls({
 - **Real-time latency on iOS:** native HLS ignores hls.js config. Label
   glass-to-glass and start-up targets with that in mind.
 
+## Worker configuration
+
+`worker/src/config.ts` validates the environment with Zod before startup. The
+root [`.env.example`](../.env.example) and [`worker/.env.example`](../worker/.env.example)
+list every variable; Compose shares tuning defaults through the
+`x-worker-tuning` anchor.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `REDIS_URL` | required | Redis connection shared by command/blocking clients and sweeper |
+| `WORKER_API_URL` / `WORKER_HOOK_SECRET` | `http://localhost:8000` / required 32+ chars | Worker lease/heartbeat/release API and shared secret |
+| `WORKER_ID` | `worker-<hostname>-<pid>` | Consumer name / lease owner (Compose sets `worker-dev` / `worker-prod`) |
+| `HLS_ROOT` / `MEDIA_RTSP_BASE_URL` | `/hls` / `rtsp://localhost:8554` | Shared output root and private MediaMTX RTSP base |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | Encoder/probe binaries installed in the worker image |
+| `WORKER_LEASE_TTL_MS` | `15000` | Lease TTL refreshed by heartbeats; renew before publishing master |
+| `HLS_SEGMENT_DURATION_SECONDS` / `HLS_PLAYLIST_SIZE` | `2` / `30` | fMP4 segment / live playlist window |
+| `HLS_RETENTION_SEGMENTS` | `10` | Extra segments kept beyond the playlist before sweeping |
+| `SWEEPER_INTERVAL_MS` / `ATTEMPT_RETENTION_MS` / `SESSION_RETENTION_MS` / `TEMP_FILE_MAX_AGE_MS` | `15000` / `300000` / `1800000` / `600000` | Cleanup cadence and retention windows for runs, sessions, temp files |
+| `MIN_FREE_DISK_BYTES` | `1073741824` | Disk watermark for aggressive sweeps and gating new encoder runs |
+| `ENCODER_MAX_RESTARTS` / `ENCODER_RESTART_BACKOFF_MS` / `ENCODER_RESTART_MAX_BACKOFF_MS` / `HEALTHY_RUN_MS` | `5` / `1000` / `15000` / `60000` | FFmpeg restart/backoff policy; healthy-run reset |
+| `PROBE_TIMEOUT_MS` / `PROBE_ATTEMPTS` | `10000` / `5` | `ffprobe` preflight limits |
+| `PLAYLIST_POLL_INTERVAL_MS` / `PROGRESS_LOG_INTERVAL_MS` | `1000` / `10000` | Variant readiness polling and FFmpeg progress logging |
+| `CONSUMER_BLOCK_MS` / `RECLAIM_MIN_IDLE_MS` / `OUTPUT_TTL_SECONDS` | `5000` / `60000` / `604800` | Stream consumer blocking/reclaim and output-binding TTL |
+
+The Compose services are `worker-dev` and `worker-prod`: both attach to
+`app-network` and `data-network`, share the profile's HLS volume with MediaMTX
+and the origin, and expose no host port. The production worker uses a
+read-only rootfs, no-new-privileges, a `/tmp` tmpfs, and a 2 GiB memory limit.
+Both images install `ffmpeg` and `su-exec`; the root entrypoint creates/chowns
+`/hls` and then drops to `bun` with `su-exec`.
+
 ## Local testing
 
 Publish a synthetic stream without OBS:
@@ -314,26 +373,30 @@ path with the stream key):
 
 ```bash
 curl http://localhost:8000/api/streams/<STREAM_ID>/playback
-# {"status":"live","url":"http://localhost:8080/hls/<SESSION_ID>/index.m3u8","expiresAt":null}
+# {"status":"live","url":"http://localhost:8080/hls/<SESSION_ID>/master.m3u8","expiresAt":null}
+# Falls back to .../<SESSION_ID>/index.m3u8 until the worker publishes hls:output.
 ```
 
-Check the Phase 1 output (MediaMTX built-in passthrough):
+Check the Phase 2 worker output (or Phase 1 fallback):
 
 ```bash
-# entry playlist exists and lists variant/audio playlists
-curl -i http://localhost:8080/hls/<SESSION_ID>/index.m3u8
+# master.m3u8 lists <run>/<variant>/index.m3u8 when the worker is active
+curl -i http://localhost:8080/hls/<SESSION_ID>/master.m3u8
+curl -sS http://localhost:8080/hls/<SESSION_ID>/1/0/index.m3u8
+curl -sS http://localhost:8080/hls/<SESSION_ID>/1/0/init.mp4
 
-# variant playlists and segments are reachable and decodable
+# Phase 1 passthrough entry playlist and variant playlists
+curl -i http://localhost:8080/hls/<SESSION_ID>/index.m3u8
 curl -sS http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
-curl -sS http://localhost:8080/hls/<SESSION_ID>/audio2_stream.m3u8
 ffprobe -v error -show_streams \
   http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
 ```
 
-Playlist/variant names come from `index.m3u8` and vary by source (e.g.
-`video1_stream.m3u8`, `audio2_stream.m3u8`), so read them rather than assuming
-fixed names. In Phase 2 the entry playlist is the worker-generated
-`master.m3u8` with explicit renditions/ABR.
+Playlist/variant names in Phase 1 come from `index.m3u8` and vary by source
+(e.g. `video1_stream.m3u8`, `audio2_stream.m3u8`), so read them rather than
+assuming fixed names. In Phase 2 the entry playlist is the worker-generated
+`master.m3u8` with explicit renditions/ABR; variant indexes are `0..n-1` in
+ladder order and run directories start at `1`.
 
 Test at least: 30fps and 60fps sources, 720p and 1080p, no audio, mono audio,
 portrait video, encoder reconnect, and a long (2h+) run.
@@ -357,6 +420,37 @@ Set `WORKER_ID`, `WORKER_LEASE_TTL_MS`, `FAKE_WORK_MS`, and `FAKE_BLOCK_MS` to
 tune the smoke run. The lease endpoints require `x-worker-secret` and a private
 peer address, so keep the API and worker on the private network.
 
+Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
+`worker/` with `worker/.env.example` values exported):
+
+```bash
+cd worker
+bun install
+bun run start                 # or: bun run dev
+bun run typecheck && bun test # 109 tests including real-FFmpeg integration
+```
+
+Worker behavior in `worker/src/`:
+
+- `index.ts` wires Redis command/blocking clients, the sweeper, and the
+  `stream:jobs` consumer (`consumer.ts`): group `workers`, own-pending drain on
+  startup, blocked reads for new entries, and `XAUTOCLAIM` reclaim of stale
+  entries across cursor pages.
+- `job-runner.ts` looks up `hls:session:<sessionId>` without logging its value,
+  validates the internal media path, acquires/renews/releases the lease via
+  `lease.ts`, probes the RTSP URL with retries, builds and encodes the ladder,
+  and maps outcomes: shutdown/transient failures leave the stream entry pending,
+  terminal/owned outcomes ACK it. Raw stderr/argv is redacted before logs.
+- `media/` contains `probe.ts`, `ladder.ts` (capped H.264 High/AAC-LC ladder,
+  level/codec/bitrate derivation), `ffmpeg-args.ts`, `encoder.ts` (process
+  groups, progress parsing, restart/backoff, healthy-run reset, fresh-lease
+  publish), atomic playlist/file helpers, and playlist validation.
+- `bindings.ts` implements session/output key validation and the Lua CAS for
+  publishing/deleting `hls:output:<sessionId>`; `sweeper.ts` enforces retention
+  and disk watermarks.
+- The origin serves `master.m3u8`/worker paths only when the output binding
+  validates; otherwise playback remains on the Phase 1 `index.m3u8` path.
+
 ## Edge-case checklist
 
 ### Ingest
@@ -369,10 +463,13 @@ peer address, so keep the API and worker on the private network.
 - [ ] Invalid/revoked key rejected at the auth hook (wrong/unknown key
       returns 401; rotation currently updates the key hash and does not kill an
       already-running session yet).
-- [ ] No audio / mono / 5.1 / multiple audio tracks handled; audio-only or
-      video-only source rejected with a clear error.
+- [ ] No audio (silent stereo fallback) and video-only sources are supported;
+      audio-only is rejected. Still verify mono/5.1/multiple audio tracks on
+      real sources.
 - [ ] VFR, interlaced, rotated, odd dimensions, 10-bit/HDR either normalized or
-      rejected with a clear error.
+      rejected with a clear error. Preflight rejects HDR/high-bit-depth and
+      interlaced input, handles rotation, and FFmpeg normalizes frames to
+      `yuv420p` at fixed output fps; real-source edge cases remain to test.
 - [ ] Stream idle with no frames hits the stale-session timeout.
 - [ ] SRT loss/jitter behaves better than RTMP on a bad network.
 - [ ] Worker read from MediaMTX (`action=read`) is authorized internally; public
@@ -385,25 +482,45 @@ peer address, so keep the API and worker on the private network.
 
 - [x] Worker lease/fencing contract rejects conflicting workers and stale
       tokens; fake worker consumes `stream:jobs`, heartbeats, releases, and ACKs.
-- [ ] FFmpeg killed with `SIGKILL`: supervisor restarts in a new attempt
-      directory, updates master atomically, and viewers recover.
+- [x] Real worker consumes `stream:jobs` with own-pending drain and
+      `XAUTOCLAIM`, resolves `hls:session:<sessionId>` without logging the key,
+      probes sources, and maps terminal/transient outcomes to ACK/pending.
+- [x] Capped H.264 High/AAC-LC ladder (1080p60/720p60/480p30/360p30 max),
+      fMP4 segments, per-run dirs, worker-generated master with
+      `FRAME-RATE`/accurate `CODECS`, and atomic playlist writes are implemented
+      and covered by unit + real-FFmpeg integration tests (mono variant,
+      multi-variant, video-only, portrait no-upscale).
+- [x] Output binding `hls:output:<sessionId>` is published only after a fresh
+      lease renewal via Lua CAS on owner/attempt/fence; stale ownership cannot
+      overwrite or clear a newer worker's binding.
+- [x] Sweeper removes expired segments, old runs, inactive session dirs, and
+      stale temp files, and enforces the disk watermark (unit-tested).
+- [ ] FFmpeg killed with `SIGKILL`: supervisor restarts in a new run
+      directory, updates master atomically, and viewers recover (supervisor
+      restart/backoff is implemented and unit-tested; verify with a real kill
+      end to end).
 - [ ] Worker restart/resume does not leave orphan FFmpeg processes or orphan
-      attempt directories.
+      run directories (process-group cleanup and sweeper implemented; verify e2e).
 - [ ] Disk watermark stops new segments before 100%; old window is evicted by
       the sweeper without 404s for in-flight viewers.
-- [ ] Source below top rendition is capped, not upscaled.
+- [ ] Source below top rendition is capped, not upscaled (unit + portrait
+      integration coverage exists; verify browser playback).
 - [ ] Multi-hour stream keeps A/V sync and stable memory.
 - [ ] Master/variant playlists are never observed half-written.
 - [ ] All renditions have aligned keyframes/GOPs.
 - [ ] Master playlist is valid with `FRAME-RATE` and accurate `CODECS`;
-      variants appear only when playable.
+      variants appear only when playable (worker unit/integration coverage
+      exists; verify in browser ABR).
 - [ ] First frame after publisher connects arrives within the startup target
       (wait for first keyframe; source GOP > 2s is detected or documented).
 
 ### Delivery and playback
 
-- [ ] CORS works from the Next.js origin; wrong origins are rejected in prod.
-- [ ] Playlist cache headers are short; segments are immutable and long-lived.
+- [x] CORS works from the configured origins; wrong origins are rejected
+      (origin unit tests).
+- [x] Playlist cache headers are short (`no-cache, no-store, must-revalidate`);
+      worker segments are immutable and long-lived (`31536000, immutable`);
+      Phase 1 segments remain `max-age=300` (origin unit tests).
 - [ ] Segment 404 for an evicted segment returns a clean error and player
       recovers.
 - [ ] Autoplay starts muted and unmutes on click; `playsInline` on iOS.

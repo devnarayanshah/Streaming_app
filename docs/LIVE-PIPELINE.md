@@ -15,7 +15,9 @@ Stack roles:
 - **MediaMTX (`media/`)** — ingest server: accepts RTMP/SRT, terminates the
   publisher connection, calls the API auth hook, writes built-in fMP4 HLS in
   Phase 1, and exposes internal API/metrics/RTSP used by the reconciler and
-  worker.
+  worker. Its custom image (`media/Dockerfile`) adds `openssl`/`wget` and
+  `ship-event.sh`, which signs and delivers `ready`/`not_ready`/`unpublish`
+  lifecycle events to the API; the per-node reconciler remains the safety net.
 - **FFmpeg worker (`worker/`)** — consumes transcode jobs, preflights each live
   session, transcodes it into a capped HLS ladder, publishes the master/output
   binding, and sweeps old output. Co-located with the origin on the same
@@ -420,7 +422,8 @@ cd server
 bun run worker:fake   # uses REDIS_URL, WORKER_HOOK_SECRET, WORKER_API_URL
 ```
 
-When a session transitions `ingesting -> live`, the reconciler inserts a
+When a session transitions `ingesting -> live`, the signed lifecycle hook (in
+the same Postgres transaction) or the reconciler fallback inserts a
 `transcode.start` outbox row; the dispatcher publishes it to `stream:jobs`. The
 outbox retries transient failures with exponential backoff (`1s` base, `60s`
 cap, `OUTBOX_MAX_ATTEMPTS=10`) via `next_attempt_at`; permanent
@@ -484,7 +487,9 @@ Worker behavior in `worker/src/`:
       (Phase 1 rejects with `409 publish_conflict`; never two active sessions
       per channel).
 - [x] Encoder reconnect within the grace window keeps the same session
-      (`RECONNECT_GRACE_MS`; auth hook and reconciler resume `ending` sessions).
+      (`RECONNECT_GRACE_MS`; signed `ready` hook resumes directly, with
+      auth-hook and reconciler fallbacks; stale/out-of-order events are
+      ignored via `last_event_at`).
 - [ ] Invalid/revoked key rejected at the auth hook (wrong/unknown key
       returns 401; rotation currently updates the key hash and does not kill an
       already-running session yet).
@@ -502,6 +507,18 @@ Worker behavior in `worker/src/`:
 - [x] API restart does not lose stream keys (hashed keys persisted in
       Postgres; rotate via `bun run db:seed -- --rotate`).
 - [ ] RTMPS/SRT port exposure and TLS/passphrase tested from outside the LAN.
+- [x] Signed lifecycle hooks (`POST /internal/hooks/ingest`) verify HMAC-SHA256
+      over the exact raw body before the timestamp replay window, dedupe
+      `eventId` in `webhook_events`, and return `202` for duplicate/ignored
+      events, `401` for bad signatures/stale timestamps, `400` for malformed
+      payloads/paths, `413` for oversized bodies, and `503` on processing
+      failure (server unit tests).
+- [x] Lifecycle events require the session's Redis media binding to match the
+      event path, store only sanitized metadata (`path_hash`, never the raw
+      path/stream key), and enqueue a single `transcode.start` on the first
+      `ingesting -> live`; the short-lived MediaMTX shipper creates UUID event
+      IDs, signs with `MEDIA_EVENT_SECRET`, retries briefly, and never logs
+      URL/path/secret (server tests + media image mock-server smoke).
 
 ### Transcode and packaging
 
@@ -579,9 +596,11 @@ Worker behavior in `worker/src/`:
 - Encoder disconnect/reconnect inside `RECONNECT_GRACE_MS` resumes the same
   session (`ending -> live`) without enqueueing a second transcode job; after
   the grace expires the old session finalizes `offline` and a reconnect creates
-  a new session. The reconciler inserts `transcode.start` outbox rows on
-  `ingesting -> live`, the dispatcher publishes them to Redis Streams, and the
-  worker lease endpoints enforce session/attempt ownership with fencing tokens.
+  a new session. Signed lifecycle hooks drive transitions (or the reconciler
+  acts as fallback); the first `ingesting -> live` inserts a
+  `transcode.start` outbox row in the same transaction, the dispatcher
+  publishes it to Redis Streams, and the worker lease endpoints enforce
+  session/attempt ownership with fencing tokens.
 - No leftover FFmpeg/worker processes after a stream ends (Phase 2+).
 - API restart keeps stream keys valid.
 - Origin keeps serving active sessions through a brief Redis outage using its

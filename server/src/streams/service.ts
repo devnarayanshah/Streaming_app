@@ -326,6 +326,21 @@ export async function markSessionBindingsCleaned(
     );
 }
 
+export async function findActiveSessionByChannelId(db: Db, channelId: string) {
+  const [session] = await db
+    .select()
+    .from(streamSessions)
+    .where(
+      and(
+        eq(streamSessions.channelId, channelId),
+        inArray(streamSessions.status, ACTIVE_SESSION_STATUSES),
+      ),
+    )
+    .orderBy(desc(streamSessions.startedAt))
+    .limit(1);
+  return session ?? null;
+}
+
 export async function findStreamWithSession(db: Db, streamId: string) {
   const [stream] = await db.select().from(streams).where(eq(streams.id, streamId)).limit(1);
   if (!stream) return null;

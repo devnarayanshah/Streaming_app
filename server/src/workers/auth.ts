@@ -1,5 +1,5 @@
-import { isPrivateIp } from "../ingest/auth";
 import { secretsEqual } from "../http/secret";
+import { isAllowedPrivatePeer } from "../http/peer";
 
 export type WorkerRequestAuth = {
   secret: string | null;
@@ -16,7 +16,5 @@ export function authorizeWorkerRequest({
   expectedSecret,
 }: WorkerRequestAuth): boolean {
   if (!secretsEqual(secret, expectedSecret)) return false;
-  if (remoteAddress === undefined) return true;
-  if (!remoteAddress) return false;
-  return isPrivateIp(remoteAddress);
+  return isAllowedPrivatePeer(remoteAddress);
 }

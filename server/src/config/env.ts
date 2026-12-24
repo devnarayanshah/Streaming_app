@@ -15,6 +15,8 @@ export type Config = {
   publicHlsBaseUrl: string;
   corsOrigins: string[];
   mediaHookSecret: string;
+  mediaEventSecret: string;
+  mediaEventReplayWindowMs: number;
   mediaApiUrl: string;
   mediaNodeId: string;
   reconcilerIntervalMs: number;
@@ -97,6 +99,11 @@ const envSchema = z.object({
   ),
   CORS_ORIGINS: csvOriginsSchema,
   MEDIA_HOOK_SECRET: z.string().min(32, "must be at least 32 characters"),
+  MEDIA_EVENT_SECRET: z.string().min(32, "must be at least 32 characters"),
+  MEDIA_EVENT_REPLAY_WINDOW_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1000).max(300_000).default(60_000),
+  ),
   MEDIA_API_URL: z.preprocess(
     emptyToUndefined,
     httpUrlSchema.default("http://localhost:9997"),
@@ -152,6 +159,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     publicHlsBaseUrl: value.PUBLIC_HLS_BASE_URL,
     corsOrigins: value.CORS_ORIGINS,
     mediaHookSecret: value.MEDIA_HOOK_SECRET,
+    mediaEventSecret: value.MEDIA_EVENT_SECRET,
+    mediaEventReplayWindowMs: value.MEDIA_EVENT_REPLAY_WINDOW_MS,
     mediaApiUrl: value.MEDIA_API_URL,
     mediaNodeId: value.MEDIA_NODE_ID,
     reconcilerIntervalMs: value.RECONCILER_INTERVAL_MS,

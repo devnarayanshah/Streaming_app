@@ -6,12 +6,14 @@ import type { MediaStore } from "../src/media/store";
 import type { WorkerLeaseStore } from "../src/workers/lease";
 
 const hookSecret = "hook-secret-".padEnd(32, "x");
+const eventSecret = "event-secret-".padEnd(32, "x");
 const workerSecret = "worker-secret-".padEnd(32, "x");
 
 const config = loadConfig({
   DATABASE_URL: "postgresql://user:pass@localhost:5432/app",
   REDIS_URL: "redis://localhost:6379",
   MEDIA_HOOK_SECRET: hookSecret,
+  MEDIA_EVENT_SECRET: eventSecret,
   WORKER_HOOK_SECRET: workerSecret,
   CORS_ORIGINS: "https://app.example",
 });

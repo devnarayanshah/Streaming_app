@@ -23,6 +23,18 @@ export async function findActiveStreamKeyByHash(db: Db, keyHash: string) {
   return key ?? null;
 }
 
+// Resolve the channel for a path credential even if the key was rotated after
+// the active session started; the session's Redis media binding still proves
+// ownership of the path.
+export async function findChannelIdByKeyHash(db: Db, keyHash: string) {
+  const [key] = await db
+    .select({ channelId: streamKeys.channelId })
+    .from(streamKeys)
+    .where(eq(streamKeys.keyHash, keyHash))
+    .limit(1);
+  return key?.channelId ?? null;
+}
+
 export async function hasActiveStreamKey(db: Db, channelId: string): Promise<boolean> {
   const [key] = await db
     .select({ id: streamKeys.id })

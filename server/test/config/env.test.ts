@@ -5,6 +5,7 @@ const base = {
   DATABASE_URL: "postgresql://user:pass@localhost:5432/app",
   REDIS_URL: "redis://localhost:6379",
   MEDIA_HOOK_SECRET: "a".repeat(32),
+  MEDIA_EVENT_SECRET: "e".repeat(32),
   WORKER_HOOK_SECRET: "w".repeat(32),
 };
 
@@ -18,6 +19,8 @@ describe("loadConfig", () => {
     expect(config.publicIngest.srt).toBe("srt://localhost:8890");
     expect(config.publicHlsBaseUrl).toBe("http://localhost:8080/hls");
     expect(config.corsOrigins).toEqual(["http://localhost:3000"]);
+    expect(config.mediaEventSecret).toBe("e".repeat(32));
+    expect(config.mediaEventReplayWindowMs).toBe(60_000);
     expect(config.mediaApiUrl).toBe("http://localhost:9997");
     expect(config.mediaNodeId).toBe("media-1");
     expect(config.reconcilerIntervalMs).toBe(2000);
@@ -35,6 +38,12 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, REDIS_URL: undefined })).toThrow("REDIS_URL");
     expect(() => loadConfig({ ...base, REDIS_URL: "http://example.com" })).toThrow("redis://");
     expect(() => loadConfig({ ...base, MEDIA_HOOK_SECRET: "short" })).toThrow("MEDIA_HOOK_SECRET");
+    expect(() => loadConfig({ ...base, MEDIA_EVENT_SECRET: undefined })).toThrow(
+      "MEDIA_EVENT_SECRET",
+    );
+    expect(() => loadConfig({ ...base, MEDIA_EVENT_SECRET: "short" })).toThrow(
+      "MEDIA_EVENT_SECRET",
+    );
     expect(() => loadConfig({ ...base, WORKER_HOOK_SECRET: undefined })).toThrow(
       "WORKER_HOOK_SECRET",
     );
@@ -53,6 +62,12 @@ describe("loadConfig", () => {
     );
     expect(() => loadConfig({ ...base, CORS_ORIGINS: "ftp://bad" })).toThrow("CORS_ORIGINS");
     expect(() => loadConfig({ ...base, MEDIA_API_URL: "ftp://bad" })).toThrow("MEDIA_API_URL");
+    expect(() => loadConfig({ ...base, MEDIA_EVENT_REPLAY_WINDOW_MS: "500" })).toThrow(
+      "MEDIA_EVENT_REPLAY_WINDOW_MS",
+    );
+    expect(() => loadConfig({ ...base, MEDIA_EVENT_REPLAY_WINDOW_MS: "301000" })).toThrow(
+      "MEDIA_EVENT_REPLAY_WINDOW_MS",
+    );
     expect(() => loadConfig({ ...base, RECONCILER_INTERVAL_MS: "100" })).toThrow(
       "RECONCILER_INTERVAL_MS",
     );

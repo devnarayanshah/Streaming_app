@@ -73,6 +73,7 @@ jobs:
           DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
           REDIS_URL: redis://127.0.0.1:6379
           MEDIA_HOOK_SECRET: ci-smoke-secret-0123456789abcdef
+          MEDIA_EVENT_SECRET: ci-smoke-event-secret-0123456789abcdef
           WORKER_HOOK_SECRET: ci-smoke-worker-secret-0123456789
           RUN_RECONCILER: "false"
           RUN_OUTBOX_DISPATCHER: "false"
@@ -158,6 +159,9 @@ jobs:
             build_args: ""
           - name: worker
             context: ./worker
+            build_args: ""
+          - name: media
+            context: ./media
             build_args: ""
     steps:
       - uses: actions/checkout@v4

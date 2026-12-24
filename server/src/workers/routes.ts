@@ -1,21 +1,11 @@
 import { Elysia } from "elysia";
 import type { Config } from "../config/env";
 import { errorBody } from "../http/errors";
+import { requestRemoteAddress } from "../http/peer";
 import { parseInput } from "../http/validation";
 import { authorizeWorkerRequest } from "./auth";
 import { acquireLeaseBodySchema, leaseTokenBodySchema } from "./schemas";
 import type { WorkerLeaseService } from "./service";
-
-type RequestIpServer = {
-  requestIP?: (request: Request) => { address?: string } | null;
-};
-
-function workerRemoteAddress(server: unknown, request: Request): string | null | undefined {
-  if (!server) return undefined;
-  const ipServer = server as RequestIpServer;
-  const address = ipServer.requestIP?.(request)?.address;
-  return address ?? null;
-}
 
 export function workerRoutes({
   config,
@@ -27,7 +17,7 @@ export function workerRoutes({
   function authorize(request: Request, server: unknown): boolean {
     return authorizeWorkerRequest({
       secret: request.headers.get("x-worker-secret"),
-      remoteAddress: workerRemoteAddress(server, request),
+      remoteAddress: requestRemoteAddress(server, request),
       expectedSecret: config.workerHookSecret,
     });
   }

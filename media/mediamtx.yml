@@ -61,3 +61,10 @@ pathDefaults:
 paths:
   "~^live/[A-Za-z0-9_-]{16,128}$":
     source: publisher
+    # Signed lifecycle hooks. MediaMTX calls the shipper with MTX_PATH in the
+    # environment; the shipper creates an event ID, signs the body, and POSTs
+    # it to the API. runOnUnavailable/runOnOffline both fire on disconnect;
+    # duplicate/sequential lifecycle events are idempotent server-side.
+    runOnAvailable: /usr/local/bin/ship-event.sh ready
+    runOnUnavailable: /usr/local/bin/ship-event.sh not_ready
+    runOnOffline: /usr/local/bin/ship-event.sh unpublish

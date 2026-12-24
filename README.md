@@ -7,8 +7,8 @@ worker are in place; the watch page is next.
 The app is:
 
 - **`client/`** — Next.js 16 web app and player (App Router, Turbopack, Tailwind CSS 4)
-- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, auth hook, reconciler, playback info, worker leases)
-- **`media/`** — MediaMTX config for RTMP/SRT ingest and built-in fMP4 HLS passthrough
+- **`server/`** — Elysia.js API on Bun (control plane: streams, lifecycle, auth hook, signed lifecycle hooks, reconciler, playback info, worker leases)
+- **`media/`** — MediaMTX config + custom image for RTMP/SRT ingest, built-in fMP4 HLS passthrough, and signed lifecycle event shipping
 - **`worker/`** — Bun FFmpeg worker: consumes `stream:jobs`, probes sources, builds the H.264/AAC ladder, publishes the master playlist/output binding, and sweeps old HLS output
 - **`origin/`** — Bun HLS origin resolving `/hls/<sessionId>/...` through Redis and serving files from the shared HLS volume
 - **Postgres 17** — durable state
@@ -27,9 +27,10 @@ healthchecks, and a small image that installs dependencies into a volume. The
 `prod` profile builds hardened standalone images. The two use separate host
 ports, so you can run either one — or both at once.
 
-> **Status:** Phase 1 media ingest/playback and the Phase 2 FFmpeg worker
-> (lease/fencing, preflight, HLS ladder, output binding, sweeper) are
-> implemented and tested, including real-FFmpeg integration tests. The
+> **Status:** Phase 1 media ingest/playback, signed lifecycle hooks with
+> webhook dedupe, and the Phase 2 FFmpeg worker (lease/fencing, preflight, HLS
+> ladder, output binding, sweeper) are implemented and tested, including
+> real-FFmpeg integration tests. The
 > frontend is still the Create Next App screen; the Next.js watch page with
 > `hls.js` is next. See [Roadmap](#roadmap) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -68,12 +69,13 @@ ports, so you can run either one — or both at once.
 cp .env.example .env
 ```
 
-Generate four secrets and put them in `.env`:
+Generate five secrets and put them in `.env`:
 
 ```bash
 openssl rand -hex 32   # POSTGRES_PASSWORD
 openssl rand -hex 32   # REDIS_PASSWORD
 openssl rand -hex 32   # MEDIA_HOOK_SECRET
+openssl rand -hex 32   # MEDIA_EVENT_SECRET
 openssl rand -hex 32   # WORKER_HOOK_SECRET
 ```
 
@@ -133,14 +135,14 @@ make clean         # stop everything and delete volumes (DB + deps)
 |---|---|---|---|---|
 | `frontend-dev` | `client/Dockerfile` → `development` | `127.0.0.1:3000` | `dev` | Turbopack HMR, bind-mounted source |
 | `backend-dev` | `server/Dockerfile` → `development` | `127.0.0.1:8000` | `dev` | `bun --watch` |
-| `media-dev` | `bluenviron/mediamtx:1.23.0` | `127.0.0.1:1935` TCP (RTMP), `127.0.0.1:8890` UDP (SRT) | `dev` | Ingest + built-in HLS into `hls_dev`; API/metrics stay internal |
+| `media-dev` | `media/Dockerfile` → `production` | `127.0.0.1:1935` TCP (RTMP), `127.0.0.1:8890` UDP (SRT) | `dev` | MediaMTX 1.23 + signed event shipper; built-in HLS into `hls_dev`; API/metrics stay internal |
 | `origin-dev` | `origin/Dockerfile` | `127.0.0.1:8080` | `dev` | Bun HLS origin, bind-mounted source, reads `hls_dev` |
 | `worker-dev` | `worker/Dockerfile` → `development` | — | `dev` | Bun + FFmpeg, reads `hls_dev`/writes worker output, bind-mounted source |
 | `postgres` | `postgres:17-alpine` | `127.0.0.1:5432` | all | Named volume `postgres_data` |
 | `redis` | `redis:7-alpine` | `127.0.0.1:6379` | all | Password + AOF, volume `redis_data` |
 | `frontend-prod` | `client/Dockerfile` → `production` | `127.0.0.1:3001` | `prod` | Next standalone |
 | `backend-prod` | `server/Dockerfile` → `production` | `127.0.0.1:8001` | `prod` | Production deps only, scoped to `MEDIA_NODE_ID=media-prod` |
-| `media-prod` | `bluenviron/mediamtx:1.23.0` | `127.0.0.1:1936` TCP (RTMP), `127.0.0.1:8891` UDP (SRT) | `prod` | Read-only rootfs, `hls_prod` |
+| `media-prod` | `media/Dockerfile` → `production` | `127.0.0.1:1936` TCP (RTMP), `127.0.0.1:8891` UDP (SRT) | `prod` | Read-only rootfs, MediaMTX 1.23 + signed event shipper, `hls_prod` |
 | `origin-prod` | `origin/Dockerfile` | `127.0.0.1:8081` | `prod` | Read-only rootfs, `hls_prod` |
 | `worker-prod` | `worker/Dockerfile` → `production` | — | `prod` | Read-only rootfs, FFmpeg included, writes `hls_prod` |
 
@@ -171,6 +173,9 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `POSTGRES_PASSWORD` | yes | — | Database password |
 | `REDIS_PASSWORD` | yes | — | Redis `requirepass` value |
 | `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL |
+| `MEDIA_EVENT_SECRET` | yes | — | Shared HMAC secret for signed MediaMTX lifecycle events (min 32 chars) |
+| `MEDIA_EVENT_REPLAY_WINDOW_MS` | no | `60000` | Signed hook timestamp replay window (1000–300000 ms) |
+| `MEDIA_EVENT_TIMEOUT_SECONDS` | no | `3` | MediaMTX shipper per-attempt `wget` timeout in seconds |
 | `WORKER_HOOK_SECRET` | yes | — | Shared secret sent in `x-worker-secret` for internal worker lease/heartbeat/release routes |
 | `NEXT_PUBLIC_API_URL` | no | `http://localhost:8000` | API URL used by the browser in dev |
 | `PROD_NEXT_PUBLIC_API_URL` | no | `http://localhost:8001` | API URL baked into the prod frontend build |
@@ -213,7 +218,10 @@ matching URL before rebuilding the prod frontend.
 Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
 `PORT`, `HOST`, `MEDIA_API_URL` (`http://media-dev:9997` or
 `http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`),
-`RUN_RECONCILER=true`, and `RUN_OUTBOX_DISPATCHER=true`. The origin receives
+`MEDIA_EVENT_SECRET`, `MEDIA_EVENT_REPLAY_WINDOW_MS`, `RUN_RECONCILER=true`,
+and `RUN_OUTBOX_DISPATCHER=true`. The media services receive
+`MEDIA_EVENT_URL` (`http://backend-dev:8000/internal/hooks/ingest` or the prod
+equivalent) and `MEDIA_EVENT_SECRET`. The origin receives
 `REDIS_URL`, `HLS_ROOT=/hls`, and
 `CORS_ORIGINS`. The worker receives `REDIS_URL`, `WORKER_API_URL`,
 `WORKER_HOOK_SECRET`, `WORKER_ID` (`worker-dev` / `worker-prod`),
@@ -262,18 +270,20 @@ Streaming_app/
 │   │   ├── channels/           # channels, key hashing/rotation, ingest URLs
 │   │   ├── streams/            # stream/session lifecycle + HTTP routes
 │   │   ├── playback/           # playback URL resolution + HTTP routes
-│   │   ├── ingest/             # MediaMTX auth hook + per-node reconciler
+│   │   ├── ingest/             # MediaMTX auth hook, signed lifecycle events, per-node reconciler
 │   │   ├── media/              # MediaMTX API client + Redis session store
 │   │   ├── outbox/             # transcode.start payloads, dispatcher, Redis Stream publisher
 │   │   ├── workers/            # worker lease/fencing store, hooks, private routes
 │   │   ├── redis/              # ioredis client
-│   │   ├── http/               # validation, errors, secret comparison
+│   │   ├── http/               # validation, errors, secret comparison, bounded body/private-peer helpers
 │   │   ├── scripts/            # db:migrate, db:seed, fake-worker
 │   │   └── system/             # /health, /ready
 │   ├── test/                   # bun:test suites (separate from src)
 │   └── package.json
 ├── media/
-│   └── mediamtx.yml            # Phase 1 MediaMTX config (RTMP/SRT, auth hook, fMP4 HLS)
+│   ├── Dockerfile              # MediaMTX 1.23 + openssl/wget + signed event shipper
+│   ├── ship-event.sh           # generates event UUIDs, signs HMAC, POSTs lifecycle hooks
+│   └── mediamtx.yml            # RTMP/SRT, auth hook, fMP4 HLS, ready/not_ready/unpublish hooks
 ├── origin/                     # Bun HLS origin (session-scoped paths + Redis lookup)
 │   ├── src/                    # config, handler, hls validation, mapping cache, server
 │   ├── test/                   # bun:test suites
@@ -352,14 +362,16 @@ cd worker && bun install && bun run start
 ```
 
 You will need Postgres/Redis running and `DATABASE_URL` / `REDIS_URL` (plus the
-media/origin/worker variables in their `.env.example` files) exported. MediaMTX can
-run from the pinned image:
+media/origin/worker variables in their `.env.example` files) exported. MediaMTX
+runs from the built custom image so its path hooks can ship signed events:
 
 ```bash
+docker build -t streamingapp-media ./media
 docker run --rm --network host \
   -e MTX_AUTHHTTPADDRESS="http://127.0.0.1:8000/internal/mediamtx/auth?secret=<secret>" \
-  -v "$PWD/media/mediamtx.yml:/mediamtx.yml:ro" \
-  bluenviron/mediamtx:1.23.0
+  -e MEDIA_EVENT_URL="http://127.0.0.1:8000/internal/hooks/ingest" \
+  -e MEDIA_EVENT_SECRET="<event-secret>" \
+  streamingapp-media
 ```
 
 ---
@@ -377,6 +389,7 @@ consistent JSON shape.
 | `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), active session, renditions |
 | `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or `{"status":"live","url":".../<sessionId>/master.m3u8","expiresAt":null}` when the worker output binding is active, otherwise `index.m3u8` |
 | `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (publish key validation, private-IP rules) |
+| `POST` | `/internal/hooks/ingest` | Signed lifecycle events from MediaMTX (`x-event-timestamp` + `x-event-signature`, idempotent by `eventId`) |
 | `POST` | `/internal/workers/lease` | Acquire/renew an idempotent worker lease for a session/attempt; returns a fencing token |
 | `POST` | `/internal/workers/heartbeat` | Renew a worker lease; stale fencing tokens return `409 lease_lost` |
 | `POST` | `/internal/workers/release` | Release a worker lease; stale fencing tokens return `409 lease_lost` |
@@ -391,6 +404,21 @@ sessions, attempt mismatches, and conflicting workers; the lease TTL is
 `WORKER_LEASE_TTL_MS`. Nothing in a lease response or transcode payload reveals
 the stream key — workers resolve the internal ingest path from
 `hls:session:<sessionId>` in Redis.
+
+Signed ingest hooks require `x-event-timestamp` (Unix seconds) and
+`x-event-signature` (hex HMAC-SHA256 over `<timestamp>.<raw body>` using
+`MEDIA_EVENT_SECRET`) from a private peer. The signature is verified over the
+exact raw body before the replay window (`MEDIA_EVENT_REPLAY_WINDOW_MS`);
+duplicates and ignored valid events return `202 {"ok":true}`, bad or stale
+signatures return `401` (`invalid_timestamp`, `invalid_signature`, or
+`stale_timestamp`), malformed payloads/paths return `400`, oversized bodies
+return `413`, and processing failures return `503`. Event IDs are generated by
+`media/ship-event.sh` because MediaMTX hooks have none. `webhook_events.payload`
+stores only sanitized metadata (`type`, `at`, `path_hash`, `channel_id`,
+`session_id`, `outcome`) and never the raw path or stream key. The event
+resolves the channel through the key hash, finds the active session, and
+requires its Redis media binding to match the event path before changing
+lifecycle state.
 
 The stream API is keyed to the seeded bootstrap channel for now; there is no
 auth or channel/stream CRUD yet. Stream keys are created/rotated with the seed
@@ -420,9 +448,11 @@ If a publisher reconnects while the channel's previous session is `ending`
 within `RECONNECT_GRACE_MS`, the API resumes that session instead of returning
 409; a fresh session is created only after the grace window expires.
 
-When the reconciler moves a session `ingesting -> live`, it inserts a
-`transcode.start` outbox row in the same Postgres transaction. The outbox
-payload contains only IDs, attempt, and ingest node — never the stream key.
+When a signed lifecycle event moves a session `ingesting -> live` (the
+per-node reconciler remains the fallback for missed hooks), it inserts a
+`transcode.start` outbox row in the same Postgres transaction; the event ID is
+deduplicated in `webhook_events`. The outbox payload contains only IDs,
+attempt, and ingest node — never the stream key.
 An outbox dispatcher claims pending rows with `FOR UPDATE SKIP LOCKED` and
 publishes them to the Redis Stream `stream:jobs`; delivery is at-least-once
 and workers deduplicate via their session/attempt lease. Transient publish or
@@ -500,13 +530,16 @@ bun run db:seed -- --rotate  # rotate key and print the new key once
 
 Tables so far: `channels`, `stream_keys` (SHA-256 hashes, no raw keys),
 `streams`, `stream_sessions` (status, ingest/media node, error, timestamps,
-plus `ending_at` for reconnect grace and `bindings_deleted_at` for binding
-cleanup retries), `outbox` (atomically written `transcode.start` jobs, with
-`next_attempt_at` retry scheduling and `failed_at` dead-letter marker), plus
-`webhook_events`/`recordings` for later phases.
-Session status moves `ingesting -> live` via the per-node reconciler, and
-`live|degraded -> ending -> live` resumes within the grace window or is
-finalized `offline|errored` after it; the Redis mapping is removed when a
+plus `ending_at` for reconnect grace, `last_event_at` for stale-event
+ordering, and `bindings_deleted_at` for binding cleanup retries), `outbox`
+(atomically written `transcode.start` jobs, with `next_attempt_at` retry
+scheduling and `failed_at` dead-letter marker), `webhook_events` (signed hook
+dedupe/audit with sanitized payloads and no raw path/stream key), and
+`recordings` for later phases.
+Session status moves `ingesting -> live` via signed lifecycle hooks or the
+per-node reconciler fallback, and `live|degraded -> ending -> live` resumes
+within the grace window or is finalized `offline|errored` after it; the Redis
+mapping is removed when a
 session finalizes, and failures deleting media/output bindings are retried on
 later reconcile passes (even with no active sessions or MediaMTX down) until
 both deletions succeed. The worker output binding `hls:output:<sessionId>` is
@@ -585,8 +618,13 @@ port, update the matching `PUBLIC_*`/`PROD_PUBLIC_*` URLs as well.
 ### Live status stays `offline` or playback returns 404
 
 - Check MediaMTX logs: `docker compose --profile dev logs media-dev`.
-- Check the backend logs for auth-hook/reconciler errors:
+- Check the backend logs for auth-hook/signed-event/reconciler errors:
   `docker compose --profile dev logs backend-dev`.
+- Check MediaMTX signed hooks: `media-dev`/`media-prod` must receive the same
+  `MEDIA_EVENT_SECRET` as the backend, and `MEDIA_EVENT_URL` must point at the
+  matching backend. A wrong secret or missing header returns `401`, and
+  timestamps older than `MEDIA_EVENT_REPLAY_WINDOW_MS` return
+  `stale_timestamp`; the reconciler still repairs missed hooks.
 - The reconciler only polls the `MEDIA_NODE_ID` matching the backend service;
   if you run the backend outside Compose, set `MEDIA_NODE_ID=media-dev` and
   `MEDIA_API_URL=http://localhost:9997` (or the container name).
@@ -658,7 +696,9 @@ version:
 - **Elysia (`server/`)** — control plane: stream creation, keys, lifecycle,
   playback info. Never in the video path.
 - **MediaMTX (`media/`)** — ingest from OBS over RTMP/SRT, built-in fMP4 HLS
-  passthrough in Phase 1, auth HTTP hook, internal API/metrics.
+  passthrough in Phase 1, auth HTTP hook, internal API/metrics, and a custom
+  image whose `ship-event.sh` signs and delivers `ready`/`not_ready`/`unpublish`
+  lifecycle events.
 - **Origin (`origin/`)** — Bun service resolving `/hls/<sessionId>/...`
   through Redis and serving the shared HLS volume with CORS/range/cache rules.
   Always sends `Vary: Origin`; when an output lookup fails it falls back to the
@@ -669,8 +709,8 @@ version:
   reads the stream over RTSP with `ffprobe` preflight, writes the capped HLS
   ladder (fMP4, 2s segments) into per-run directories on the same local disk as
   its origin, publishes `hls:output:<sessionId>`, and sweeps old output.
-- **Postgres** — durable state (channels, streams, sessions, keys, webhooks,
-  outbox).
+- **Postgres** — durable state (channels, streams, sessions, keys, sanitized
+  webhook events, outbox).
 - **Redis** — live state, `stream:jobs` transcode command stream, worker
   leases/fencing counters, output bindings, presence, pub/sub.
 
@@ -680,10 +720,11 @@ Two rules drive the design:
    Postgres is down, active playback and media processes keep running; if
    Redis drops briefly, the origin falls back to a bounded local mapping cache.
    New publishes/reconnects and new transcode jobs wait for the control plane.
-   Phase 1 repairs lifecycle `ingesting -> live -> ending -> offline` through
-   the reconciler + Redis lease, with a reconnect grace window and an
-   outbox-to-Redis-Streams `transcode.start` handoff. The Phase 2 FFmpeg worker
-   is implemented; signed ingest hooks remain.
+   Signed lifecycle hooks drive `ingesting -> live -> ending -> offline` with
+   webhook dedupe and a reconnect grace window, while the per-node reconciler
+   remains the safety net for missed hooks under a Redis lease. The first
+   `ingesting -> live` writes an outbox row that the dispatcher hands off to
+   Redis Streams. The Phase 2 FFmpeg worker is implemented.
 2. **Separate services by failure domain and scaling axis.** API is stateless,
    workers are CPU/GPU-bound, MediaMTX is network-bound, origin is
    disk/egress-bound. Worker and origin scale together as a media node because
@@ -715,7 +756,7 @@ every push, pull request, and manual dispatch:
 - **Origin** — install, `bun run typecheck`, `bun test`
 - **Worker** — install FFmpeg, install, `bun run typecheck`, `bun test`
   (including real-FFmpeg integration tests)
-- **Docker** — build all four `production` images (no push)
+- **Docker** — build all five `production` images (frontend, server, origin, worker, media; no push)
 
 There is no registry push or deploy step yet; the Docker job only proves the
 Dockerfiles still build.
@@ -744,6 +785,7 @@ cd worker && bun run typecheck && bun test
 - [x] Seeded/persisted bootstrap channel stream key + RTMP/SRT ingest URLs (SHA-256 at rest, rotate supported)
 - [x] `POST /api/streams`, `GET /api/streams/:id`, playback info, and MediaMTX auth hook
 - [x] Redis session mapping + per-node reconciler (`ingesting -> live -> offline|errored`) with compare-and-expire lease
+- [x] Signed lifecycle hooks (HMAC/timestamp, `webhook_events` dedupe, event shipper, custom media image; reconciler safety net)
 - [x] MediaMTX 1.23 in Compose (RTMP/SRT, built-in fMP4 HLS passthrough, auth hook, internal API/metrics)
 - [x] Session-scoped HLS origin (Redis lookup, CORS, HEAD/range, cache headers, bounded outage cache)
 - [x] End-to-end RTMP and SRT verification in dev and prod profiles
@@ -765,7 +807,7 @@ cd worker && bun run typecheck && bun test
 
 - [x] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
 - [x] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
-- [ ] Signed ingest hook shipper + webhook dedupe (distroless MediaMTX hook replacement)
+- [x] Signed ingest hook shipper + webhook dedupe (custom Alpine media image; reconciler remains fallback)
 - [ ] Caddy/nginx origin option alongside/replacing the Bun origin for TLS/CDN features
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
 
@@ -774,7 +816,7 @@ cd worker && bun run typecheck && bun test
 - [x] Postgres schema and migrations (channels, streams, sessions, keys; later-phase tables scaffolded)
 - [x] Phase 1 session state machine with reconciler and idempotent transitions
 - [x] Reconnect grace window, outbox dispatcher, and worker lease/fencing contract (fake worker)
-- [ ] Signed ingest hooks + webhook dedupe
+- [x] Signed ingest hooks + webhook dedupe
 - [ ] Viewer status/counts via Redis (no DB writes per viewer)
 
 **Phase 4 — interactivity and low latency**
@@ -815,8 +857,8 @@ Before exposing it publicly:
 - Put a reverse proxy with TLS in front of the API and origin; do not expose
   Postgres, Redis, MediaMTX's internal RTSP/API/metrics/HLS ports, or the raw
   origin unless the CDN needs it.
-- Use real secrets (all four: Postgres, Redis, media hook, worker hook) and
-  Docker secrets instead of plain env vars.
+- Use real secrets (all five: Postgres, Redis, media hook, media event secret,
+  worker hook) and Docker secrets instead of plain env vars.
 - Remove host port mappings for Postgres and Redis; separate dev and prod
   databases/volumes.
 - Sweep old MediaMTX `/hls/live` files on the media/origin node (the worker

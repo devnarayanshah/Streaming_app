@@ -10,6 +10,7 @@ import {
   createWorkerLeaseService,
   type WorkerLeaseDeps,
   type WorkerSession,
+  type WorkerSessionDegradeInput,
 } from "../../src/workers/service";
 
 const sessionId = "11111111-1111-4111-8111-111111111111";
@@ -18,9 +19,11 @@ class FakeLeaseStore implements WorkerLeaseStore {
   acquireCalls: LeaseAcquireInput[] = [];
   renewCalls: Array<LeaseTokenInput & { ttlMs: number }> = [];
   releaseCalls: LeaseTokenInput[] = [];
+  verifyCalls: LeaseTokenInput[] = [];
   acquireResult: LeaseAcquireResult = { ok: true, fence: 3, reused: false };
   renewResult: LeaseMutationResult = { ok: true };
   releaseResult: LeaseMutationResult = { ok: true };
+  verifyResult: LeaseMutationResult = { ok: true };
 
   async acquire(input: LeaseAcquireInput) {
     this.acquireCalls.push(input);
@@ -34,18 +37,35 @@ class FakeLeaseStore implements WorkerLeaseStore {
     this.releaseCalls.push(input);
     return this.releaseResult;
   }
+  async verify(input: LeaseTokenInput) {
+    this.verifyCalls.push(input);
+    return this.verifyResult;
+  }
 }
 
 function setup(
   session: WorkerSession | null = { id: sessionId, status: "live", attempt: 1 },
 ) {
   const leaseStore = new FakeLeaseStore();
+  const degradedCalls: WorkerSessionDegradeInput[] = [];
+  let degradedResult = true;
   const deps: WorkerLeaseDeps = {
     findSession: async () => session,
     leaseStore,
     leaseTtlMs: 15_000,
+    async markSessionDegraded(input) {
+      degradedCalls.push(input);
+      return degradedResult;
+    },
   };
-  return { service: createWorkerLeaseService(deps), leaseStore };
+  return {
+    service: createWorkerLeaseService(deps),
+    leaseStore,
+    degradedCalls,
+    setDegradedResult(value: boolean) {
+      degradedResult = value;
+    },
+  };
 }
 
 describe("worker lease service acquire", () => {
@@ -149,6 +169,7 @@ describe("worker lease service renew and release", () => {
         findSession: async () => ({ id: sessionId, status, attempt: 1 }),
         leaseStore,
         leaseTtlMs: 15_000,
+        markSessionDegraded: async () => true,
       });
       expect(await service.renew(token)).toMatchObject({
         ok: false,
@@ -163,6 +184,7 @@ describe("worker lease service renew and release", () => {
       findSession: async () => ({ id: sessionId, status: "live", attempt: 2 }),
       leaseStore,
       leaseTtlMs: 15_000,
+      markSessionDegraded: async () => true,
     });
     expect(await service.renew(token)).toMatchObject({
       ok: false,
@@ -170,5 +192,87 @@ describe("worker lease service renew and release", () => {
       code: "attempt_mismatch",
     });
     expect(leaseStore.renewCalls).toHaveLength(0);
+  });
+});
+
+describe("worker status degradation", () => {
+  const body = {
+    sessionId,
+    attempt: 1,
+    workerId: "worker-a",
+    fence: 5,
+    status: "degraded" as const,
+    reason: "transcoder_failed" as const,
+  };
+  const token = { sessionId, attempt: 1, workerId: "worker-a", fence: 5 };
+
+  test("rejects missing, inactive, and attempt-mismatched sessions before touching Redis", async () => {
+    const missing = setup(null);
+    expect(await missing.service.reportDegraded(body)).toEqual({
+      ok: false,
+      status: 404,
+      code: "session_not_found",
+      message: "Session not found",
+    });
+    expect(missing.leaseStore.verifyCalls).toHaveLength(0);
+
+    for (const status of ["ingesting", "transcoding", "ending", "offline", "errored"] as const) {
+      const inactive = setup({ id: sessionId, status, attempt: 1 });
+      expect(await inactive.service.reportDegraded(body)).toMatchObject({
+        ok: false,
+        status: 409,
+        code: "session_not_active",
+      });
+      expect(inactive.leaseStore.verifyCalls).toHaveLength(0);
+    }
+
+    const mismatch = setup({ id: sessionId, status: "live", attempt: 2 });
+    expect(await mismatch.service.reportDegraded(body)).toMatchObject({
+      ok: false,
+      status: 409,
+      code: "attempt_mismatch",
+    });
+    expect(mismatch.leaseStore.verifyCalls).toHaveLength(0);
+  });
+
+  test("rejects stale fencing tokens without updating session state", async () => {
+    const { service, leaseStore, degradedCalls } = setup();
+    leaseStore.verifyResult = { ok: false, reason: "lease_lost" };
+
+    expect(await service.reportDegraded(body)).toEqual({
+      ok: false,
+      status: 409,
+      code: "lease_lost",
+      message: "Worker lease is no longer held",
+    });
+    expect(leaseStore.verifyCalls).toEqual([token]);
+    expect(leaseStore.renewCalls).toHaveLength(0);
+    expect(degradedCalls).toHaveLength(0);
+  });
+
+  test("marks live and already-degraded sessions degraded for the current lease owner", async () => {
+    for (const status of ["live", "degraded"] as const) {
+      const { service, leaseStore, degradedCalls } = setup({
+        id: sessionId,
+        status,
+        attempt: 1,
+      });
+
+      expect(await service.reportDegraded(body)).toEqual({ ok: true });
+      expect(leaseStore.verifyCalls).toEqual([token]);
+      expect(leaseStore.renewCalls).toHaveLength(0);
+      expect(degradedCalls).toEqual([
+        { sessionId, attempt: 1, reason: "transcoder_failed" },
+      ]);
+    }
+  });
+
+  test("is idempotent when the conditional database update loses a lifecycle race", async () => {
+    const { service, leaseStore, degradedCalls, setDegradedResult } = setup();
+    setDegradedResult(false);
+
+    expect(await service.reportDegraded(body)).toEqual({ ok: true });
+    expect(leaseStore.verifyCalls).toEqual([token]);
+    expect(degradedCalls).toHaveLength(1);
   });
 });

@@ -36,6 +36,9 @@ const workerLeaseStore: WorkerLeaseStore = {
   async release() {
     return { ok: true };
   },
+  async verify() {
+    return { ok: true };
+  },
 };
 
 function appWithDb(execute: (query: unknown) => Promise<unknown> = async () => []) {

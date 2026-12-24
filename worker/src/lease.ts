@@ -37,6 +37,17 @@ export type ReleaseResult =
   | { kind: "rejected"; status: number; code: string | null }
   | ApiTransient;
 
+export type WorkerDegradeReason =
+  | "preflight_rejected"
+  | "probe_failed"
+  | "transcoder_failed";
+
+export type DegradeReportResult =
+  | { kind: "ok" }
+  | { kind: "lease_lost" }
+  | { kind: "rejected"; status: number; code: string | null }
+  | ApiTransient;
+
 export type HeartbeatOutcome =
   | "ok"
   | "transient"
@@ -180,6 +191,31 @@ export class WorkerApiClient {
 
   async release(token: LeaseToken): Promise<ReleaseResult> {
     const result = await this.post("/internal/workers/release", token);
+    if (result.kind === "transient") return result;
+
+    const { response, json } = result;
+    if (response.ok) {
+      return { kind: "ok" };
+    }
+    if (response.status >= 500) {
+      return { kind: "transient", reason: `http_${response.status}` };
+    }
+    const code = errorCodeFromBody(json);
+    if (response.status === 409 && code === "lease_lost") {
+      return { kind: "lease_lost" };
+    }
+    return { kind: "rejected", status: response.status, code };
+  }
+
+  async reportDegraded(
+    token: LeaseToken,
+    reason: WorkerDegradeReason,
+  ): Promise<DegradeReportResult> {
+    const result = await this.post("/internal/workers/status", {
+      ...token,
+      status: "degraded",
+      reason,
+    });
     if (result.kind === "transient") return result;
 
     const { response, json } = result;

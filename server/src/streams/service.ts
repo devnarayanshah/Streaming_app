@@ -256,6 +256,31 @@ export async function markSessionEnding(
   return Boolean(updated);
 }
 
+// A worker that permanently gives up on an active session (terminal preflight,
+// probe, or encoder failure) moves the still-published session to `degraded`
+// and records a bounded error code. The conditional update keeps a stale report
+// from overwriting a newer lifecycle transition.
+export async function markSessionDegraded(
+  db: Db,
+  sessionId: string,
+  error: string,
+  expected: { attempt?: number } = {},
+): Promise<boolean> {
+  const conditions = [
+    eq(streamSessions.id, sessionId),
+    inArray(streamSessions.status, ["live", "degraded"]),
+  ];
+  if (expected.attempt !== undefined) {
+    conditions.push(eq(streamSessions.attempt, expected.attempt));
+  }
+  const [updated] = await db
+    .update(streamSessions)
+    .set({ status: "degraded", error })
+    .where(and(...conditions))
+    .returning({ id: streamSessions.id });
+  return Boolean(updated);
+}
+
 export type FinalizeSessionExpectation = {
   status?: StreamSessionStatus;
   endingAt?: Date | null;

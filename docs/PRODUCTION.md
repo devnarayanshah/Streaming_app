@@ -167,12 +167,20 @@ source-quality passthrough. It validates the full lifecycle without a worker:
   expired leases return `409 lease_lost`.
 - `POST /internal/workers/release` with the same token deletes the lease;
   stale tokens return `409 lease_lost`.
-- All three routes require the `x-worker-secret` header matching
+- `POST /internal/workers/status` with the same token plus
+  `{status: "degraded", reason}` verifies the exact owner/attempt/fence without
+  extending the TTL, rejects non-live/inactive sessions, and conditionally
+  updates `live|degraded -> degraded` with a bounded error reason
+  (`preflight_rejected`, `probe_failed`, or `transcoder_failed`).
+- All four routes require the `x-worker-secret` header matching
   `WORKER_HOOK_SECRET` and reject public/malformed peer addresses (strict
   IPv4/IPv6 parsing of private ranges). Errors and logs never
   include the stream key or media path. The worker ACKs only terminal
   session/attempt acquire rejections and leaves conflicts, credential errors,
-  and validation failures pending for retry.
+  and validation failures pending for retry. Terminal worker failures report
+  degradation only while the worker still holds the lease; shutdown,
+  session-end, and lease-loss aborts never report, and report failures are
+  logged without blocking ACK/release.
 
 **Phase 2 target (worker + reliable events):**
 
@@ -566,10 +574,6 @@ POST /internal/hooks/ingest             // x-event-timestamp + x-event-signature
   413:  payload_too_large
   503:  event_unavailable          // processing failed; shipper retries
 
-POST /internal/hooks/worker             // signed worker status/attempt events (Phase 2)
-  body: { eventId, type: "status"|"attempt_failed", sessionId, ... }
-  202:  { "ok": true }
-
 POST /internal/workers/lease            // x-worker-secret + private peer
   body: { sessionId, attempt, workerId }
   200:  { "ok": true, "lease": { sessionId, attempt, workerId, fence, ttlMs } }
@@ -586,6 +590,14 @@ POST /internal/workers/release          // x-worker-secret + private peer
   body: { sessionId, attempt, workerId, fence }
   200:  { "ok": true }
   409:  lease_lost
+
+POST /internal/workers/status           // x-worker-secret + private peer
+  body: { sessionId, attempt, workerId, fence, status: "degraded",
+          reason: "preflight_rejected"|"probe_failed"|"transcoder_failed" }
+  200:  { "ok": true }
+  404:  session_not_found
+  409:  session_not_active | attempt_mismatch | lease_lost
+  503:  status_unavailable
 ```
 
 Outbox jobs use topic `transcode.start` and the keyless JSON payload
@@ -668,19 +680,31 @@ new publishes with a clear error rather than degrading everyone.
   fencing token so a stale worker cannot write to a new attempt. On lease
   acquire rejection, only terminal session/attempt errors ACK the stream entry;
   conflicts, bad credentials, and validation failures stay pending for retry.
-  Reconciler reclaims expired leases and retries binding cleanup until complete.
+  Before reporting a terminal session degradation the worker verifies the
+  current lease owner/attempt/fence without extending its TTL, so a stale
+  worker cannot overwrite newer lifecycle state. Reconciler reclaims expired
+  leases and retries binding cleanup until complete.
 - **FFmpeg attempt recovery:** supervisor restarts into a new attempt directory
   with backoff and max retries; worker updates the master atomically and
-  records the attempt. Repeated failures mark the session `degraded`/`errored`
-  and alert. Input timeouts ensure FFmpeg exits when the publisher vanishes
-  instead of hanging.
+  records the attempt. Terminal preflight, probe, or encoder failures report a
+  bounded reason through the lease-checked status endpoint and mark the session
+  `degraded`; report failures still ACK and release normally, and shutdown/
+  session-end/lease-loss aborts never report. Input timeouts ensure FFmpeg exits
+  when the publisher vanishes instead of hanging.
 - **Backpressure:** bounded queues; worker refuses new sessions when saturated
   (retry with delay / DLQ after max retries); never grow unbounded memory for
   jobs.
-- **Graceful shutdown:** API drains HTTP; worker stops claiming, finishes or
-  cleanly stops FFmpeg (kill process group), flushes VOD uploads, releases the
-  lease; origin drains; ingest keeps streams until encoders reconnect
-  elsewhere.
+- **Graceful shutdown:** API stops accepting HTTP connections, drains
+  in-flight requests, stops reconciler/outbox loops, and closes Redis/Postgres;
+  origin stops accepting connections, drains in-flight responses, and closes
+  Redis; worker stops claiming jobs, aborts the active job with reason
+  `shutdown` (leaving its stream entry pending for reclaim), stops FFmpeg via
+  the process group, waits for the sweeper tick, releases its lease, and closes
+  both Redis clients. All three paths are idempotent, run every cleanup step
+  even when one fails (logging only error names), set exit code 1 on cleanup
+  failure, force-exit after a 20s shutdown deadline, and force-exit immediately
+  on a second signal. Ingest keeps streams until encoders reconnect elsewhere.
+  VOD upload/finalization is not implemented yet.
 - **Cleanup:** sweeper removes old attempts/segments beyond the retention
   margin, expired sessions after a delay, and orphan FFmpeg processes on
   worker restart. Cleanup must be idempotent.

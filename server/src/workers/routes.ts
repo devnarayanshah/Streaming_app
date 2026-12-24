@@ -4,7 +4,11 @@ import { errorBody } from "../http/errors";
 import { requestRemoteAddress } from "../http/peer";
 import { parseInput } from "../http/validation";
 import { authorizeWorkerRequest } from "./auth";
-import { acquireLeaseBodySchema, leaseTokenBodySchema } from "./schemas";
+import {
+  acquireLeaseBodySchema,
+  leaseTokenBodySchema,
+  workerStatusBodySchema,
+} from "./schemas";
 import type { WorkerLeaseService } from "./service";
 
 export function workerRoutes({
@@ -90,6 +94,29 @@ export function workerRoutes({
           name: error instanceof Error ? error.name : "unknown",
         });
         return status(503, errorBody("lease_unavailable", "Worker lease unavailable"));
+      }
+    })
+    .post("/internal/workers/status", async ({ request, body, status, server }) => {
+      if (!authorize(request, server)) {
+        return status(403, errorBody("forbidden", "Forbidden"));
+      }
+
+      const parsed = parseInput(workerStatusBodySchema, body);
+      if (!parsed.ok) {
+        return status(400, parsed.body);
+      }
+
+      try {
+        const result = await service.reportDegraded(parsed.value);
+        if (!result.ok) {
+          return status(result.status, errorBody(result.code, result.message));
+        }
+        return { ok: true };
+      } catch (error) {
+        console.error("worker status report failed", {
+          name: error instanceof Error ? error.name : "unknown",
+        });
+        return status(503, errorBody("status_unavailable", "Worker status unavailable"));
       }
     });
 }

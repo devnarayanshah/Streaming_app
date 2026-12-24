@@ -17,6 +17,7 @@ function fakeService(overrides: Partial<WorkerLeaseService> = {}) {
     acquire: [] as unknown[],
     renew: [] as unknown[],
     release: [] as unknown[],
+    reportDegraded: [] as unknown[],
   };
   const service: WorkerLeaseService = {
     async acquire(input) {
@@ -29,6 +30,10 @@ function fakeService(overrides: Partial<WorkerLeaseService> = {}) {
     },
     async release(input) {
       calls.release.push(input);
+      return { ok: true } as WorkerReleaseResult;
+    },
+    async reportDegraded(input) {
+      calls.reportDegraded.push(input);
       return { ok: true } as WorkerReleaseResult;
     },
     ...overrides,
@@ -57,13 +62,26 @@ describe("worker routes", () => {
     const body = { sessionId, attempt: 1, workerId: "worker-a" };
 
     for (const secret of [null, "wrong"]) {
-      const response = await app.handle(post("/internal/workers/lease", body, secret));
-      expect(response.status).toBe(403);
-      expect(await response.json()).toEqual({
-        error: { code: "forbidden", message: "Forbidden" },
-      });
+      for (const [path, bodyForPath] of [
+        ["/internal/workers/lease", body],
+        [
+          "/internal/workers/status",
+          {
+            ...token,
+            status: "degraded",
+            reason: "transcoder_failed",
+          },
+        ],
+      ] as const) {
+        const response = await app.handle(post(path, bodyForPath, secret));
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual({
+          error: { code: "forbidden", message: "Forbidden" },
+        });
+      }
     }
     expect(calls.acquire).toHaveLength(0);
+    expect(calls.reportDegraded).toHaveLength(0);
   });
 
   test("validates request bodies", async () => {
@@ -82,9 +100,19 @@ describe("worker routes", () => {
       post("/internal/workers/release", { ...token, extra: true }),
     );
     expect(release.status).toBe(400);
+
+    for (const invalidStatus of [
+      { ...token, status: "degraded", reason: "freeform error text" },
+      { ...token, status: "offline", reason: "transcoder_failed" },
+      { ...token, status: "degraded", reason: "transcoder_failed", extra: true },
+    ]) {
+      const response = await app.handle(post("/internal/workers/status", invalidStatus));
+      expect(response.status).toBe(400);
+    }
     expect(calls.acquire).toHaveLength(0);
     expect(calls.renew).toHaveLength(0);
     expect(calls.release).toHaveLength(0);
+    expect(calls.reportDegraded).toHaveLength(0);
   });
 
   test("acquires, renews, and releases a lease", async () => {
@@ -108,6 +136,22 @@ describe("worker routes", () => {
     expect(calls.release).toEqual([token]);
   });
 
+  test("accepts a bounded degraded status report with the lease token", async () => {
+    const { service, calls } = fakeService();
+    const app = appWith(service);
+    const statusBody = {
+      ...token,
+      status: "degraded",
+      reason: "preflight_rejected",
+    };
+
+    const response = await app.handle(post("/internal/workers/status", statusBody));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(calls.reportDegraded).toEqual([statusBody]);
+  });
+
   test("maps service errors to HTTP errors", async () => {
     const { service } = fakeService({
       async acquire() {
@@ -127,6 +171,14 @@ describe("worker routes", () => {
         };
       },
       async release() {
+        return {
+          ok: false,
+          status: 409,
+          code: "lease_lost",
+          message: "Worker lease is no longer held",
+        };
+      },
+      async reportDegraded() {
         return {
           ok: false,
           status: 409,
@@ -156,12 +208,27 @@ describe("worker routes", () => {
     expect(await release.json()).toEqual({
       error: { code: "lease_lost", message: "Worker lease is no longer held" },
     });
+
+    const statusReport = await app.handle(
+      post("/internal/workers/status", {
+        ...token,
+        status: "degraded",
+        reason: "transcoder_failed",
+      }),
+    );
+    expect(statusReport.status).toBe(409);
+    expect(await statusReport.json()).toEqual({
+      error: { code: "lease_lost", message: "Worker lease is no longer held" },
+    });
   });
 
   test("returns 503 without leaking details when the lease backend fails", async () => {
     const { service } = fakeService({
       async acquire() {
         throw new Error("redis password in error");
+      },
+      async reportDegraded() {
+        throw new Error("postgres password in error");
       },
     });
     const app = appWith(service);
@@ -177,6 +244,19 @@ describe("worker routes", () => {
         error: { code: "lease_unavailable", message: "Worker lease unavailable" },
       });
       expect(JSON.stringify(logged)).not.toContain("redis password");
+
+      const statusFailure = await app.handle(
+        post("/internal/workers/status", {
+          ...token,
+          status: "degraded",
+          reason: "transcoder_failed",
+        }),
+      );
+      expect(statusFailure.status).toBe(503);
+      expect(await statusFailure.json()).toEqual({
+        error: { code: "status_unavailable", message: "Worker status unavailable" },
+      });
+      expect(JSON.stringify(logged)).not.toContain("postgres password");
     } finally {
       console.error = originalError;
     }

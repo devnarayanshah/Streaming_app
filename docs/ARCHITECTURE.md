@@ -162,11 +162,13 @@ worker ladder; never run both HLS outputs on one path.
    attempts) via `next_attempt_at`; permanent `invalid_payload` failures and
    exhausted rows are dead-lettered via `failed_at` and skipped so they cannot
    block later jobs. Worker hooks
-   (`/internal/workers/lease|heartbeat|release`, shared secret +
+   (`/internal/workers/lease|heartbeat|release|status`, shared secret +
    private peer with strict IPv4/IPv6 parsing) guard per-session Redis leases
-   and fencing tokens; a worker
-   resolves the internal path from `hls:session:<sessionId>` and a fake worker
-   exercises the full job/lease/ACK loop.
+   and fencing tokens; a terminal preflight/probe/encoder failure verifies the
+   current lease fence without extending its TTL and conditionally marks the
+   session `degraded` with a bounded reason. A worker resolves the internal
+   path from `hls:session:<sessionId>` and a fake worker exercises the full
+   job/lease/ACK loop.
 6. The origin service (`origin/`) serves `/hls/<sessionId>/<file>` by reading
    the Redis mapping and then the shared HLS volume. The viewer URL is
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8`; it never contains the stream
@@ -283,8 +285,8 @@ Redis keys (examples, namespaced):
 | `POST` | `/internal/workers/lease` | Acquire/renew a session/attempt lease; returns fencing token | implemented |
 | `POST` | `/internal/workers/heartbeat` | Renew lease TTL; stale fencing token returns `409 lease_lost` | implemented |
 | `POST` | `/internal/workers/release` | Release lease; stale fencing token returns `409 lease_lost` | implemented |
+| `POST` | `/internal/workers/status` | Lease-fenced worker degradation report with bounded reason | implemented |
 | `POST` | `/internal/hooks/ingest` | Signed, timestamped, idempotent ingest events from the event shipper | implemented |
-| `POST` | `/internal/hooks/worker` | Signed worker status/attempt events (beyond lease heartbeat) | planned (Phase 2) |
 | `GET` | `/health` | Liveness (no database dependency) | implemented |
 | `GET` | `/ready` | Readiness (database check) | implemented |
 | `GET` | `/metrics` | Prometheus metrics | planned |
@@ -294,7 +296,9 @@ requires the `MEDIA_HOOK_SECRET` query secret and enforces publish key checks
 and private-IP checks per action. The worker lease endpoints require the
 `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a private peer address;
 acquire rejects missing/non-active sessions, attempt mismatches, and lease
-conflicts, while heartbeat/release reject stale fencing tokens as `lease_lost`.
+conflicts, heartbeat/release reject stale fencing tokens as `lease_lost`, and
+status reports require a live/degraded session, matching attempt, and the
+current lease owner/attempt/fence before applying a bounded degradation reason.
 Signed ingest hooks require the `x-event-timestamp` header (Unix seconds) and
 `x-event-signature` header (hex HMAC-SHA256 over `<timestamp>.<raw body>` using
 `MEDIA_EVENT_SECRET`) within `MEDIA_EVENT_REPLAY_WINDOW_MS`, plus a private
@@ -323,7 +327,16 @@ Rules:
   expired, and `active → offline|errored` with conditional SQL updates; the
   per-node reconciler runs under a Redis lock and cleans up the Redis session
   mapping after finalizing. Resuming an `ending` session keeps the same
-  session/attempt and does not enqueue another transcode job.
+  session/attempt and does not enqueue another transcode job. A worker's
+  terminal preflight/probe/encoder failure may move `live|degraded → degraded`
+  with a bounded error reason after checking the session/attempt and current
+  lease fence; a lost fence, ending session, or shutdown never reports.
+- Graceful shutdown is idempotent and bounded: API/origin stop accepting new
+  connections and drain in-flight requests before closing dependencies; the
+  worker stops claiming, aborts the active job as pending for reclaim, stops
+  FFmpeg by process group, and releases its lease. Every service runs all
+  cleanup steps after a failure, sets exit code 1 on cleanup errors, and
+  force-exits after 20s or immediately on a second signal.
 - External side effects (enqueue job, update cache, send event) go through the
   `outbox` table + dispatcher, or are safely retryable. The `transcode.start`
   row is inserted in the same transaction as `ingesting → live`; do not rely on
@@ -403,7 +416,7 @@ hardware:
 | Postgres down | Control plane degrades; existing media path unaffected; new auth/state changes fail; reconcile when back |
 | Redis down | Origin serves active playback from its bounded local mapping cache; new auth bindings fail, reconciler pauses, queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
 | MediaMTX/ingest node down | Publishers drop and must reconnect to an available node; workers see input failure and retry/degrade |
-| Worker/FFmpeg crash | Lease expires or supervisor restarts into a new attempt with backoff/master swap; session `degraded`; alert |
+| Worker/FFmpeg crash | Supervisor restarts into a new attempt with backoff/master swap; a terminal failure report marks the session `degraded` while the lease is held; lease expiry is detected later; alert |
 | Media node (worker+origin) down | Session ends/restarts on another media node with a new path; playback info updates; players reload |
 | Origin disk full | Stop accepting new segments before 100%; sweeper evicts old window; alert |
 | CDN issue | Fallback to origin or second CDN later; player retries |

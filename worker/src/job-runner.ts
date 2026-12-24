@@ -10,7 +10,12 @@ import {
 import type { WorkerConfig } from "./config";
 import type { JobOutcome, ProcessJob } from "./consumer";
 import type { Logger } from "./logger";
-import { LeaseKeeper, acquireLeaseWithRetry, type WorkerApiClient } from "./lease";
+import {
+  LeaseKeeper,
+  acquireLeaseWithRetry,
+  type WorkerApiClient,
+  type WorkerDegradeReason,
+} from "./lease";
 import { superviseEncoding } from "./media/encoder";
 import { buildLadder } from "./media/ladder";
 import {
@@ -25,7 +30,7 @@ export type JobRunnerDeps = {
   redis: Redis;
   config: WorkerConfig;
   log: Logger;
-  api: Pick<WorkerApiClient, "acquire" | "heartbeat" | "release">;
+  api: Pick<WorkerApiClient, "acquire" | "heartbeat" | "release" | "reportDegraded">;
   sweeper: Pick<OutputSweeper, "ensureDiskSpace">;
   probeSource?: typeof probeWithRetries;
   superviseEncoder?: typeof superviseEncoding;
@@ -165,6 +170,58 @@ export function createJobProcessor(deps: JobRunnerDeps): ProcessJob {
     });
     keeper.start();
 
+    // Report only while this worker still holds the lease and the job was not
+    // stopped by shutdown, session end, or lease loss. The server verifies the
+    // same lease fence, so a stale report cannot mutate a newer lifecycle. The
+    // report is best effort: the job still ACKs and releases its lease.
+    const reportDegraded = async (reason: WorkerDegradeReason): Promise<void> => {
+      if (control.signal.aborted || !keeper.active) return;
+      const token = {
+        sessionId: lease.sessionId,
+        attempt: lease.attempt,
+        workerId: lease.workerId,
+        fence: lease.fence,
+      };
+      try {
+        const result = await deps.api.reportDegraded(token, reason);
+        if (result.kind === "ok") {
+          deps.log.warn("reported degraded worker session", {
+            ...baseMeta,
+            fence: lease.fence,
+            reason,
+          });
+        } else if (result.kind === "transient") {
+          deps.log.warn("worker status report unavailable; continuing", {
+            ...baseMeta,
+            fence: lease.fence,
+            reason,
+            reportReason: result.reason,
+          });
+        } else if (result.kind === "lease_lost") {
+          deps.log.warn("worker status report rejected; lease lost", {
+            ...baseMeta,
+            fence: lease.fence,
+            reason,
+          });
+        } else {
+          deps.log.warn("worker status report rejected", {
+            ...baseMeta,
+            fence: lease.fence,
+            reason,
+            status: result.status,
+            code: result.code,
+          });
+        }
+      } catch (error) {
+        deps.log.warn("worker status report failed; continuing", {
+          ...baseMeta,
+          fence: lease.fence,
+          reason,
+          errorName: errorName(error),
+        });
+      }
+    };
+
     let outcome: JobOutcome | null = null;
     try {
       if (!control.signal.aborted) {
@@ -199,6 +256,7 @@ export function createJobProcessor(deps: JobRunnerDeps): ProcessJob {
               code: error.code,
               message: error.message,
             });
+            await reportDegraded("preflight_rejected");
             outcome = { action: "ack" };
           } else if (error instanceof ProbeProcessError) {
             const terminal =
@@ -209,9 +267,12 @@ export function createJobProcessor(deps: JobRunnerDeps): ProcessJob {
               code: error.code,
               diagnostic: error.diagnostic ?? null,
             });
-            outcome = terminal
-              ? { action: "ack" }
-              : { action: "pending", reason: "probe_failed" };
+            if (terminal) {
+              await reportDegraded("probe_failed");
+              outcome = { action: "ack" };
+            } else {
+              outcome = { action: "pending", reason: "probe_failed" };
+            }
           } else {
             deps.log.warn("ffprobe error", {
               ...baseMeta,
@@ -263,6 +324,7 @@ export function createJobProcessor(deps: JobRunnerDeps): ProcessJob {
               maxRestarts: result.maxRestarts,
               lastPublishedRun: result.lastPublishedRun,
             });
+            await reportDegraded("transcoder_failed");
             if (result.lastPublishedRun !== null) {
               try {
                 const removed = await deleteOutputBindingIfOwned(

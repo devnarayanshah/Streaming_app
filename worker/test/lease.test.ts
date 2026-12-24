@@ -160,6 +160,50 @@ describe("WorkerApiClient", () => {
     ).release(token);
     expect(transient).toEqual({ kind: "transient", reason: "TypeError" });
   });
+
+  test("reports degraded status with the lease token and classifies outcomes", async () => {
+    const { calls, fetchImpl } = fakeFetch(() => jsonResponse({ ok: true }));
+    const ok = await client(fetchImpl).reportDegraded(token, "transcoder_failed");
+    expect(ok).toEqual({ kind: "ok" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("http://api.internal:8000/internal/workers/status");
+    expect(calls[0]!.init.method).toBe("POST");
+    expect(calls[0]!.init.headers).toMatchObject({
+      "x-worker-secret": "worker-secret-0123456789abcdef",
+      "content-type": "application/json",
+    });
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+      ...token,
+      status: "degraded",
+      reason: "transcoder_failed",
+    });
+
+    const lost = await client(
+      fakeFetch(() => jsonResponse({ error: { code: "lease_lost" } }, 409)).fetchImpl,
+    ).reportDegraded(token, "preflight_rejected");
+    expect(lost).toEqual({ kind: "lease_lost" });
+
+    const rejected = await client(
+      fakeFetch(() => jsonResponse({ error: { code: "session_not_active" } }, 409)).fetchImpl,
+    ).reportDegraded(token, "probe_failed");
+    expect(rejected).toEqual({
+      kind: "rejected",
+      status: 409,
+      code: "session_not_active",
+    });
+
+    const transient = await client(
+      fakeFetch(() => jsonResponse({ error: { code: "status_unavailable" } }, 503)).fetchImpl,
+    ).reportDegraded(token, "transcoder_failed");
+    expect(transient).toEqual({ kind: "transient", reason: "http_503" });
+
+    const network = await client(
+      fakeFetch(async () => {
+        throw new TypeError("down");
+      }).fetchImpl,
+    ).reportDegraded(token, "transcoder_failed");
+    expect(network).toEqual({ kind: "transient", reason: "TypeError" });
+  });
 });
 
 describe("acquireLeaseWithRetry", () => {

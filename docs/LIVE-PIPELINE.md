@@ -449,7 +449,7 @@ Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 cd worker
 bun install
 bun run start                 # or: bun run dev
-bun run typecheck && bun test # 111 tests including real-FFmpeg integration
+bun run typecheck && bun test # 121 tests including real-FFmpeg integration
 ```
 
 Worker behavior in `worker/src/`:
@@ -457,7 +457,10 @@ Worker behavior in `worker/src/`:
 - `index.ts` wires Redis command/blocking clients, the sweeper, and the
   `stream:jobs` consumer (`consumer.ts`): group `workers`, own-pending drain on
   startup, blocked reads for new entries, and `XAUTOCLAIM` reclaim of stale
-  entries across cursor pages.
+  entries across cursor pages. `shutdown.ts` coordinates idempotent
+  SIGINT/SIGTERM shutdown: it aborts the active job, stops claiming and the
+  sweeper, closes both Redis clients, continues cleanup after a failed step,
+  and force-exits after the 20s deadline or on a second signal.
 - `job-runner.ts` looks up `hls:session:<sessionId>` without logging its value,
   validates the internal media path, acquires/renews/releases the lease via
   `lease.ts`, probes the RTSP URL with retries, builds and encodes the ladder,
@@ -465,7 +468,12 @@ Worker behavior in `worker/src/`:
   terminal/owned outcomes ACK it. Lease acquire rejections ACK only terminal
   `session_not_found`/`session_not_active`/`attempt_mismatch`; `lease_conflict`,
   bad/missing credentials, validation failures, and unknown rejections remain
-  pending for reclaim. Raw stderr/argv is redacted before logs.
+  pending for reclaim. Terminal preflight, probe, and encoder failures report a
+  bounded reason (`preflight_rejected`, `probe_failed`, `transcoder_failed`) via
+  `POST /internal/workers/status` while the lease is still held so the API can
+  move a `live|degraded` session to `degraded`; shutdown, session-end, and
+  lease-loss aborts skip the report, and a rejected/unavailable report still
+  ACKs and releases normally. Raw stderr/argv is redacted before logs.
 - `media/` contains `probe.ts`, `ladder.ts` (capped H.264 High/AAC-LC ladder,
   level/codec/bitrate derivation), `ffmpeg-args.ts`, `encoder.ts` (process
   groups, progress parsing, restart/backoff, healthy-run reset, fresh-lease
@@ -535,6 +543,12 @@ Worker behavior in `worker/src/`:
 - [x] Real worker consumes `stream:jobs` with own-pending drain and
       `XAUTOCLAIM`, resolves `hls:session:<sessionId>` without logging the key,
       probes sources, and maps terminal/transient outcomes to ACK/pending.
+- [x] Terminal preflight/probe/encoder failures report `degraded` with a
+      bounded error code only while the worker still holds the lease; stale,
+      shutdown, session-ended, and lease-lost outcomes do not report (server +
+      worker tests).
+- [ ] Worker crash/lease-expiry detection: a dead worker that never reports is
+      not yet reflected in session state until the session/path ends.
 - [x] Capped H.264 High/AAC-LC ladder (1080p60/720p60/480p30/360p30 max),
       fMP4 segments, per-run dirs, worker-generated master with
       `FRAME-RATE`/accurate `CODECS`, and atomic playlist writes are implemented

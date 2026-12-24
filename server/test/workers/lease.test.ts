@@ -4,6 +4,7 @@ import {
   ACQUIRE_LEASE_SCRIPT,
   RELEASE_LEASE_SCRIPT,
   RENEW_LEASE_SCRIPT,
+  VERIFY_LEASE_SCRIPT,
   RedisWorkerLeaseStore,
   workerFenceKey,
   workerLeaseKey,
@@ -65,6 +66,12 @@ describe("RedisWorkerLeaseStore", () => {
     await expect(
       renewStore.renew({ sessionId, attempt: 1, workerId: "worker-a", fence: 1, ttlMs: 15_000 }),
     ).rejects.toThrow("unexpected worker lease mutation response");
+
+    const verify = fakeRedis([7]);
+    const verifyStore = new RedisWorkerLeaseStore(verify.redis);
+    await expect(
+      verifyStore.verify({ sessionId, attempt: 1, workerId: "worker-a", fence: 1 }),
+    ).rejects.toThrow("unexpected worker lease mutation response");
   });
 
   test("renews with the exact fencing token and reports lease_lost on mismatch", async () => {
@@ -104,5 +111,25 @@ describe("RedisWorkerLeaseStore", () => {
         "4",
       ],
     });
+  });
+
+  test("verifies the exact fencing token without extending the TTL", async () => {
+    const { redis, calls } = fakeRedis([1, 0]);
+    const store = new RedisWorkerLeaseStore(redis);
+    const input = { sessionId, attempt: 2, workerId: "worker-a", fence: 4 };
+
+    expect(await store.verify(input)).toEqual({ ok: true });
+    expect(await store.verify(input)).toEqual({ ok: false, reason: "lease_lost" });
+    expect(calls[0]).toEqual({
+      script: VERIFY_LEASE_SCRIPT,
+      keys: 1,
+      args: [
+        "worker:lease:11111111-1111-4111-8111-111111111111",
+        "worker-a",
+        "2",
+        "4",
+      ],
+    });
+    expect(calls[0]?.script).not.toContain("PEXPIRE");
   });
 });

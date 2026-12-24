@@ -393,6 +393,7 @@ consistent JSON shape.
 | `POST` | `/internal/workers/lease` | Acquire/renew an idempotent worker lease for a session/attempt; returns a fencing token |
 | `POST` | `/internal/workers/heartbeat` | Renew a worker lease; stale fencing tokens return `409 lease_lost` |
 | `POST` | `/internal/workers/release` | Release a worker lease; stale fencing tokens return `409 lease_lost` |
+| `POST` | `/internal/workers/status` | Worker reports a terminal failure; fences the current lease owner and moves a live/degraded session to `degraded` with a bounded reason |
 
 Worker routes require the `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a
 private-network peer (strict IPv4/IPv6 parsing covers loopback, RFC1918,
@@ -401,9 +402,12 @@ be exposed publicly. The acquire
 endpoint keys leases by `worker:lease:<sessionId>` with a monotonic
 `worker:fence:<sessionId>` counter in Redis. Acquire rejects missing/inactive
 sessions, attempt mismatches, and conflicting workers; the lease TTL is
-`WORKER_LEASE_TTL_MS`. Nothing in a lease response or transcode payload reveals
-the stream key — workers resolve the internal ingest path from
-`hls:session:<sessionId>` in Redis.
+`WORKER_LEASE_TTL_MS`. The non-mutating status check verifies the exact
+owner/attempt/fence without extending the TTL, then conditionally updates
+`live|degraded -> degraded` with a bounded error code (`preflight_rejected`,
+`probe_failed`, or `transcoder_failed`). Nothing in a lease response or
+transcode payload reveals the stream key — workers resolve the internal ingest
+path from `hls:session:<sessionId>` in Redis.
 
 Signed ingest hooks require `x-event-timestamp` (Unix seconds) and
 `x-event-signature` (hex HMAC-SHA256 over `<timestamp>.<raw body>` using
@@ -496,7 +500,10 @@ same stream and writes actual HLS:
   exponential backoff, releases the lease and clears an owned output binding on
   permanent failure, and uses a periodic sweeper to remove expired segments,
   old runs, inactive session dirs, and stale temp files while enforcing
-  `MIN_FREE_DISK_BYTES`.
+  `MIN_FREE_DISK_BYTES`. Terminal preflight, probe, and encoder failures report
+  a bounded reason to `/internal/workers/status` before releasing the lease so
+  the live session becomes `degraded`; shutdown, session-end, and lease-loss
+  aborts never report, and a failed report still ACKs and releases normally.
 - Leaves jobs pending rather than ACKing on `lease_conflict`, bad/missing
   worker credentials, or validation errors; only terminal session/attempt
   rejections are acknowledged. Aborts before creating a run when shutdown or
@@ -537,7 +544,8 @@ scheduling and `failed_at` dead-letter marker), `webhook_events` (signed hook
 dedupe/audit with sanitized payloads and no raw path/stream key), and
 `recordings` for later phases.
 Session status moves `ingesting -> live` via signed lifecycle hooks or the
-per-node reconciler fallback, and `live|degraded -> ending -> live` resumes
+per-node reconciler fallback, `live|degraded -> degraded` via a lease-fenced
+worker terminal-failure report, and `live|degraded -> ending -> live` resumes
 within the grace window or is finalized `offline|errored` after it; the Redis
 mapping is removed when a
 session finalizes, and failures deleting media/output bindings are retried on
@@ -808,6 +816,7 @@ cd worker && bun run typecheck && bun test
 - [x] `worker/` service with ffprobe preflight, FFmpeg supervisor, per-attempt dirs, leases
 - [x] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
 - [x] Signed ingest hook shipper + webhook dedupe (custom Alpine media image; reconciler remains fallback)
+- [x] Lease-fenced worker failure reporting marks live sessions `degraded` with bounded error codes
 - [ ] Caddy/nginx origin option alongside/replacing the Bun origin for TLS/CDN features
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
 

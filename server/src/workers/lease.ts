@@ -90,10 +90,26 @@ redis.call("DEL", leaseKey)
 return 1
 `;
 
+// Non-mutating ownership check used before a worker reports session state
+// (for example degradation after a terminal encoder failure). It deliberately
+// does not extend the TTL; the key's own expiry still bounds a dead worker.
+export const VERIFY_LEASE_SCRIPT = `
+local leaseKey = KEYS[1]
+local owner = ARGV[1]
+local attempt = ARGV[2]
+local fence = ARGV[3]
+
+if redis.call("HGET", leaseKey, "owner") ~= owner then return 0 end
+if redis.call("HGET", leaseKey, "attempt") ~= attempt then return 0 end
+if redis.call("HGET", leaseKey, "fence") ~= fence then return 0 end
+return 1
+`;
+
 export interface WorkerLeaseStore {
   acquire(input: LeaseAcquireInput): Promise<LeaseAcquireResult>;
   renew(input: LeaseTokenInput & { ttlMs: number }): Promise<LeaseMutationResult>;
   release(input: LeaseTokenInput): Promise<LeaseMutationResult>;
+  verify(input: LeaseTokenInput): Promise<LeaseMutationResult>;
 }
 
 function parseAcquireResult(raw: unknown): LeaseAcquireResult {
@@ -153,6 +169,18 @@ export class RedisWorkerLeaseStore implements WorkerLeaseStore {
   async release(input: LeaseTokenInput): Promise<LeaseMutationResult> {
     const raw = await this.redis.eval(
       RELEASE_LEASE_SCRIPT,
+      1,
+      workerLeaseKey(input.sessionId),
+      input.workerId,
+      String(input.attempt),
+      String(input.fence),
+    );
+    return parseMutationResult(raw);
+  }
+
+  async verify(input: LeaseTokenInput): Promise<LeaseMutationResult> {
+    const raw = await this.redis.eval(
+      VERIFY_LEASE_SCRIPT,
       1,
       workerLeaseKey(input.sessionId),
       input.workerId,

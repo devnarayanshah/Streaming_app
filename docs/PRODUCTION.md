@@ -155,8 +155,10 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 **Worker lease contract (implemented in the API and consumed by `worker/`):**
 
 - Redis keys: `worker:lease:<sessionId>` (hash with `owner`, `attempt`,
-  `fence`; TTL `WORKER_LEASE_TTL_MS`) and `worker:fence:<sessionId>`
-  (monotonic counter). Lua scripts make acquire/renew/release atomic.
+  `fence`; TTL `WORKER_LEASE_TTL_MS`), `worker:fence:<sessionId>`
+  (monotonic counter), and `worker:lease-seen:<sessionId>` (last successful
+  acquire/renew/release timestamp, 1h TTL). Lua scripts make
+  acquire/renew/release and the activity-marker update atomic.
 - `POST /internal/workers/lease` with `{sessionId, attempt, workerId}`:
   idempotent for the same worker/attempt, returns `{fence, ttlMs}`; rejects
   missing/non-active sessions (`404 session_not_found`, `409
@@ -181,6 +183,19 @@ source-quality passthrough. It validates the full lifecycle without a worker:
   degradation only while the worker still holds the lease; shutdown,
   session-end, and lease-loss aborts never report, and report failures are
   logged without blocking ACK/release.
+- Crash detection: the reconciler inspects each active session's lease through
+  a non-mutating read of `worker:lease:<sessionId>` and
+  `worker:lease-seen:<sessionId>`; an active lease only counts when its
+  `attempt` matches the session attempt. For a `live` session with an absent
+  lease, it marks `live -> degraded` only once the lease has been gone for
+  `WORKER_LEASE_TTL_MS + WORKER_LEASE_GRACE_MS` since `lastSeenAt`
+  (`worker_lease_expired`), or once `WORKER_LEASE_GRACE_MS` has elapsed since
+  `max(lastEventAt, startedAt)` when no lease was ever seen
+  (`worker_lease_missing`). Already `degraded` sessions and
+  `ingesting`/`transcoding`/`ending` sessions are not lease-checked; a missing
+  media path still takes precedence and moves a live/degraded session to
+  `ending`. Active leases and leases still inside the grace window leave the
+  session unchanged.
 
 **Phase 2 target (worker + reliable events):**
 

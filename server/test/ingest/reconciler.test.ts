@@ -3,6 +3,7 @@ import type { Db } from "../../src/db/client";
 import type { MediaApi } from "../../src/media/client";
 import type { MediaOutputStore } from "../../src/media/output-store";
 import type { MediaStore } from "../../src/media/store";
+import type { WorkerLeaseInspector } from "../../src/workers/lease";
 import {
   planSessionReconciliation,
   reconcileOnce,
@@ -177,6 +178,155 @@ describe("planSessionReconciliation", () => {
     ).toEqual({ action: "finalize", status: "offline", error: null });
   });
 
+  test("does not degrade a live session while a worker lease is active", () => {
+    expect(
+      planSessionReconciliation({
+        status: "live",
+        startedAt,
+        endingAt: null,
+        hasMediaBinding: true,
+        mediaPathReady: true,
+        now: expired,
+        workerLease: { state: "active" },
+        workerLeaseTtlMs: 15_000,
+        workerLeaseGraceMs: 30_000,
+      }),
+    ).toEqual({ action: "none" });
+  });
+
+  test("degrades a live session when its lease was never seen after the grace window", () => {
+    const insideGrace = new Date(startedAt.getTime() + 29_999);
+    const atGrace = new Date(startedAt.getTime() + 30_000);
+    const base = {
+      status: "live" as const,
+      startedAt,
+      endingAt: null,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      workerLease: { state: "absent" as const, lastSeenAt: null },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    };
+
+    expect(planSessionReconciliation({ ...base, now: insideGrace })).toEqual({
+      action: "none",
+    });
+    expect(planSessionReconciliation({ ...base, now: atGrace })).toEqual({
+      action: "mark_degraded",
+      error: "worker_lease_missing",
+    });
+  });
+
+  test("uses the last ingest event as the reference when no lease was ever seen", () => {
+    const lastEventAt = new Date(startedAt.getTime() + 50_000);
+    const now = new Date(startedAt.getTime() + 60_000);
+    const base = {
+      status: "live" as const,
+      startedAt,
+      endingAt: null,
+      lastEventAt,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      workerLease: { state: "absent" as const, lastSeenAt: null },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    };
+
+    expect(planSessionReconciliation({ ...base, now })).toEqual({
+      action: "none",
+    });
+    expect(
+      planSessionReconciliation({
+        ...base,
+        now: new Date(lastEventAt.getTime() + 30_000),
+      }),
+    ).toEqual({ action: "mark_degraded", error: "worker_lease_missing" });
+  });
+
+  test("degrades a live session after a previously seen lease expires plus grace", () => {
+    const lastSeenAt = new Date(startedAt.getTime() + 10_000);
+    const base = {
+      status: "live" as const,
+      startedAt,
+      endingAt: null,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      workerLease: { state: "absent" as const, lastSeenAt },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    };
+
+    expect(
+      planSessionReconciliation({
+        ...base,
+        now: new Date(lastSeenAt.getTime() + 44_999),
+      }),
+    ).toEqual({ action: "none" });
+    expect(
+      planSessionReconciliation({
+        ...base,
+        now: new Date(lastSeenAt.getTime() + 45_000),
+      }),
+    ).toEqual({ action: "mark_degraded", error: "worker_lease_expired" });
+  });
+
+  test("leaves degraded sessions alone and does not lease-check non-live states", () => {
+    const expiredLease = { state: "absent" as const, lastSeenAt: startedAt };
+    expect(
+      planSessionReconciliation({
+        status: "degraded",
+        startedAt,
+        endingAt: null,
+        hasMediaBinding: true,
+        mediaPathReady: true,
+        now: expired,
+        workerLease: expiredLease,
+      }),
+    ).toEqual({ action: "none" });
+
+    for (const status of ["ingesting", "transcoding"] as const) {
+      expect(
+        planSessionReconciliation({
+          status,
+          startedAt,
+          endingAt: null,
+          hasMediaBinding: true,
+          mediaPathReady: true,
+          now: expired,
+          workerLease: expiredLease,
+        }),
+      ).toEqual(status === "ingesting" ? { action: "mark_live" } : { action: "none" });
+    }
+
+    expect(
+      planSessionReconciliation({
+        status: "ending",
+        startedAt,
+        endingAt: new Date(startedAt.getTime() + 50_000),
+        hasMediaBinding: true,
+        mediaPathReady: false,
+        now: expired,
+        workerLease: expiredLease,
+      }),
+    ).toEqual({ action: "none" });
+  });
+
+  test("prioritizes a missing media path over worker lease loss", () => {
+    expect(
+      planSessionReconciliation({
+        status: "live",
+        startedAt,
+        endingAt: null,
+        hasMediaBinding: true,
+        mediaPathReady: false,
+        now: expired,
+        workerLease: { state: "absent", lastSeenAt: startedAt },
+        workerLeaseTtlMs: 15_000,
+        workerLeaseGraceMs: 30_000,
+      }),
+    ).toEqual({ action: "mark_ending" });
+  });
+
   test("handles transcoding and already-ended states", () => {
     expect(
       planSessionReconciliation({
@@ -235,6 +385,227 @@ function makeOutputStore(overrides: Partial<MediaOutputStore> = {}): MediaOutput
   };
 }
 
+function makeLeaseInspector(
+  overrides: Partial<WorkerLeaseInspector> = {},
+): WorkerLeaseInspector {
+  return {
+    async inspect() {
+      return { state: "absent", lastSeenAt: null };
+    },
+    ...overrides,
+  };
+}
+
+type LiveSessionFixture = {
+  id: string;
+  channelId: string;
+  status: "live" | "degraded" | "ingesting" | "transcoding" | "ending";
+  attempt: number;
+  startedAt: Date;
+  endingAt: Date | null;
+  lastEventAt: Date | null;
+};
+
+const liveSession: LiveSessionFixture = {
+  id: sessionId,
+  channelId: "22222222-2222-4222-8222-222222222222",
+  status: "live",
+  attempt: 2,
+  startedAt,
+  endingAt: null,
+  lastEventAt: null,
+};
+
+function makeLiveDeps(
+  overrides: Partial<ReconcileDeps> & {
+    session?: Partial<LiveSessionFixture>;
+    now?: () => Date;
+  } = {},
+): {
+  deps: ReconcileDeps;
+  degraded: Array<{ sessionId: string; error: string; expected?: { attempt?: number } }>;
+} {
+  const { session = {}, now = () => expired, ...rest } = overrides;
+  const degraded: Array<{
+    sessionId: string;
+    error: string;
+    expected?: { attempt?: number };
+  }> = [];
+  const activeSession = { ...liveSession, ...session };
+  const deps: ReconcileDeps = {
+    db: {} as Db,
+    nodeId: "media-1",
+    now,
+    mediaStore: makeMediaStore({
+      async getSessionMediaPath() {
+        return mediaPath;
+      },
+    }),
+    mediaApi: {
+      async listPaths() {
+        return [{ name: mediaPath, ready: true }];
+      },
+    },
+    workerLeaseStore: makeLeaseInspector(),
+    ...rest,
+    services: {
+      async listActiveSessions() {
+        return [activeSession];
+      },
+      async listSessionsPendingBindingCleanup() {
+        return [];
+      },
+      async markSessionDegraded(_db, id, error, expected) {
+        degraded.push({ sessionId: id, error, expected });
+        return true;
+      },
+      ...rest.services,
+    },
+  };
+  return { deps, degraded };
+}
+
+describe("reconcileOnce worker lease detection", () => {
+  test("marks a live session degraded when its lease is missing after grace", async () => {
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: null };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 0,
+      markedDegraded: 1,
+      finalized: 0,
+      cleanedBindings: 0,
+    });
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+  });
+
+  test("marks a live session degraded when its lease expired plus grace", async () => {
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: startedAt };
+        },
+      }),
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_expired", expected: { attempt: 2 } },
+    ]);
+  });
+
+  test("leaves a live session alone when a current-attempt lease is active or within grace", async () => {
+    const active = makeLiveDeps({
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-a",
+            attempt: 2,
+            fence: 7,
+            remainingTtlMs: 12_000,
+            lastSeenAt: startedAt,
+          };
+        },
+      }),
+    });
+    const activeSummary = await reconcileOnce(active.deps);
+    expect(activeSummary.markedDegraded).toBe(0);
+    expect(active.degraded).toEqual([]);
+
+    const withinGrace = makeLiveDeps({
+      now: () => fresh,
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: null };
+        },
+      }),
+      workerLeaseGraceMs: 30_000,
+    });
+    const graceSummary = await reconcileOnce(withinGrace.deps);
+    expect(graceSummary.markedDegraded).toBe(0);
+    expect(withinGrace.degraded).toEqual([]);
+  });
+
+  test("treats an active lease from a stale attempt as absent", async () => {
+    const { deps, degraded } = makeLiveDeps({
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-old",
+            attempt: 1,
+            fence: 3,
+            remainingTtlMs: 12_000,
+            lastSeenAt: null,
+          };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+  });
+
+  test("does not degrade degraded sessions or live sessions whose media path is gone", async () => {
+    const degradedLease = makeLeaseInspector({
+      async inspect() {
+        return { state: "absent", lastSeenAt: startedAt };
+      },
+    });
+    const alreadyDegraded = makeLiveDeps({
+      session: { status: "degraded" },
+      workerLeaseStore: degradedLease,
+    });
+    const degradedSummary = await reconcileOnce(alreadyDegraded.deps);
+    expect(degradedSummary.markedDegraded).toBe(0);
+    expect(degradedSummary.markedEnding).toBe(0);
+    expect(alreadyDegraded.degraded).toEqual([]);
+
+    const pathsGone = makeLiveDeps({
+      workerLeaseStore: degradedLease,
+      mediaApi: {
+        async listPaths() {
+          return [];
+        },
+      },
+      services: {
+        async markSessionEnding() {
+          return true;
+        },
+      },
+    });
+    const endingSummary = await reconcileOnce(pathsGone.deps);
+    expect(endingSummary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 1,
+      markedDegraded: 0,
+      finalized: 0,
+      cleanedBindings: 0,
+    });
+    expect(pathsGone.degraded).toEqual([]);
+  });
+});
+
 describe("reconcileOnce binding cleanup", () => {
   test("retries failed binding cleanup with no active sessions and MediaMTX down", async () => {
     let mediaDeleteAttempts = 0;
@@ -264,6 +635,7 @@ describe("reconcileOnce binding cleanup", () => {
           throw new Error("mediamtx down");
         },
       },
+      workerLeaseStore: makeLeaseInspector(),
       log: (message, meta) => logs.push({ message, meta }),
       services: {
         async listActiveSessions() {
@@ -283,6 +655,7 @@ describe("reconcileOnce binding cleanup", () => {
       checked: 0,
       markedLive: 0,
       markedEnding: 0,
+      markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
     });
@@ -332,6 +705,7 @@ describe("reconcileOnce binding cleanup", () => {
           return [];
         },
       },
+      workerLeaseStore: makeLeaseInspector(),
       log: (message) => logs.push(message),
       services: {
         async listActiveSessions() {
@@ -341,8 +715,10 @@ describe("reconcileOnce binding cleanup", () => {
               id: sessionId,
               channelId: "22222222-2222-4222-8222-222222222222",
               status: "ending",
+              attempt: 1,
               startedAt,
               endingAt,
+              lastEventAt: null,
             },
           ];
         },
@@ -365,6 +741,7 @@ describe("reconcileOnce binding cleanup", () => {
       checked: 1,
       markedLive: 0,
       markedEnding: 0,
+      markedDegraded: 0,
       finalized: 1,
       cleanedBindings: 0,
     });
@@ -378,6 +755,7 @@ describe("reconcileOnce binding cleanup", () => {
       checked: 0,
       markedLive: 0,
       markedEnding: 0,
+      markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 1,
     });

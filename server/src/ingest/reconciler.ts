@@ -10,29 +10,70 @@ import {
   listActiveSessions,
   listSessionsPendingBindingCleanup,
   markSessionBindingsCleaned,
+  markSessionDegraded,
   markSessionEnding,
   markSessionLive,
 } from "../streams/service";
+import type { WorkerLeaseInspector } from "../workers/lease";
 import { isValidMediaPath } from "./auth";
 
 const INGEST_STARTUP_GRACE_MS = 20_000;
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
+export const DEFAULT_WORKER_LEASE_TTL_MS = 15_000;
+export const DEFAULT_WORKER_LEASE_GRACE_MS = 30_000;
+
+export type WorkerLeaseObservation =
+  | { state: "active" }
+  | { state: "absent"; lastSeenAt: Date | null };
 
 export type ReconciliationInput = {
   status: StreamSessionStatus;
   startedAt: Date;
   endingAt: Date | null;
+  lastEventAt?: Date | null;
   hasMediaBinding: boolean;
   mediaPathReady: boolean;
   now: Date;
   reconnectGraceMs?: number;
+  workerLease?: WorkerLeaseObservation;
+  workerLeaseTtlMs?: number;
+  workerLeaseGraceMs?: number;
 };
 
 export type ReconciliationPlan =
   | { action: "none" }
   | { action: "mark_live" }
   | { action: "mark_ending" }
+  | {
+      action: "mark_degraded";
+      error: "worker_lease_expired" | "worker_lease_missing";
+    }
   | { action: "finalize"; status: "offline" | "errored"; error: string | null };
+
+function planWorkerLeaseLoss(
+  input: ReconciliationInput,
+  lease: Extract<WorkerLeaseObservation, { state: "absent" }>,
+): ReconciliationPlan | null {
+  const ttlMs = input.workerLeaseTtlMs ?? DEFAULT_WORKER_LEASE_TTL_MS;
+  const graceMs = input.workerLeaseGraceMs ?? DEFAULT_WORKER_LEASE_GRACE_MS;
+
+  if (lease.lastSeenAt) {
+    const absentMs = input.now.getTime() - lease.lastSeenAt.getTime();
+    if (absentMs >= ttlMs + graceMs) {
+      return { action: "mark_degraded", error: "worker_lease_expired" };
+    }
+    return null;
+  }
+
+  const liveReference =
+    input.lastEventAt && input.lastEventAt.getTime() > input.startedAt.getTime()
+      ? input.lastEventAt
+      : input.startedAt;
+  if (input.now.getTime() - liveReference.getTime() >= graceMs) {
+    return { action: "mark_degraded", error: "worker_lease_missing" };
+  }
+  return null;
+}
 
 export function planSessionReconciliation(input: ReconciliationInput): ReconciliationPlan {
   if (input.status === "offline" || input.status === "errored") {
@@ -64,10 +105,13 @@ export function planSessionReconciliation(input: ReconciliationInput): Reconcili
   }
 
   if (input.status === "live" || input.status === "degraded") {
-    if (input.mediaPathReady) {
-      return { action: "none" };
+    if (!input.mediaPathReady) {
+      return { action: "mark_ending" };
     }
-    return { action: "mark_ending" };
+    if (input.status === "live" && input.workerLease?.state === "absent") {
+      return planWorkerLeaseLoss(input, input.workerLease) ?? { action: "none" };
+    }
+    return { action: "none" };
   }
 
   if (input.status === "ending") {
@@ -92,6 +136,7 @@ export type ReconcileServices = {
   listSessionsPendingBindingCleanup: typeof listSessionsPendingBindingCleanup;
   markSessionLive: typeof markSessionLive;
   markSessionEnding: typeof markSessionEnding;
+  markSessionDegraded: typeof markSessionDegraded;
   finalizeSession: typeof finalizeSession;
   markSessionBindingsCleaned: typeof markSessionBindingsCleaned;
 };
@@ -101,6 +146,7 @@ const defaultReconcileServices: ReconcileServices = {
   listSessionsPendingBindingCleanup,
   markSessionLive,
   markSessionEnding,
+  markSessionDegraded,
   finalizeSession,
   markSessionBindingsCleaned,
 };
@@ -111,8 +157,11 @@ export type ReconcileDeps = {
   mediaStore: MediaStore;
   mediaOutputStore?: MediaOutputStore;
   mediaApi: MediaApi;
+  workerLeaseStore: WorkerLeaseInspector;
   now?: () => Date;
   reconnectGraceMs?: number;
+  workerLeaseTtlMs?: number;
+  workerLeaseGraceMs?: number;
   log?: (message: string, meta?: Record<string, unknown>) => void;
   services?: Partial<ReconcileServices>;
 };
@@ -121,6 +170,7 @@ export type ReconcileSummary = {
   checked: number;
   markedLive: number;
   markedEnding: number;
+  markedDegraded: number;
   finalized: number;
   cleanedBindings: number;
 };
@@ -174,6 +224,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     checked: 0,
     markedLive: 0,
     markedEnding: 0,
+    markedDegraded: 0,
     finalized: 0,
     cleanedBindings: 0,
   };
@@ -209,14 +260,24 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     summary.checked += 1;
     const mediaPath = await deps.mediaStore.getSessionMediaPath(session.id);
     const validBinding = mediaPath !== null && isValidMediaPath(mediaPath);
+    const lease = await deps.workerLeaseStore.inspect(session.id);
+    const leaseMatchesSession =
+      lease.state === "active" && lease.attempt === session.attempt;
+    const workerLease: WorkerLeaseObservation = leaseMatchesSession
+      ? { state: "active" }
+      : { state: "absent", lastSeenAt: lease.lastSeenAt };
     const plan = planSessionReconciliation({
       status: session.status,
       startedAt: session.startedAt,
       endingAt: session.endingAt,
+      lastEventAt: session.lastEventAt,
       hasMediaBinding: validBinding,
       mediaPathReady: validBinding ? pathReady.get(mediaPath) === true : false,
       now,
       reconnectGraceMs: deps.reconnectGraceMs,
+      workerLease,
+      workerLeaseTtlMs: deps.workerLeaseTtlMs,
+      workerLeaseGraceMs: deps.workerLeaseGraceMs,
     });
 
     if (plan.action === "mark_live") {
@@ -229,6 +290,17 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     if (plan.action === "mark_ending") {
       if (await services.markSessionEnding(deps.db, session.id, now)) {
         summary.markedEnding += 1;
+      }
+      continue;
+    }
+
+    if (plan.action === "mark_degraded") {
+      if (
+        await services.markSessionDegraded(deps.db, session.id, plan.error, {
+          attempt: session.attempt,
+        })
+      ) {
+        summary.markedDegraded += 1;
       }
       continue;
     }
@@ -268,9 +340,12 @@ export function startReconciler({
   mediaStore,
   mediaOutputStore,
   mediaApi,
+  workerLeaseStore,
   lock,
   intervalMs,
   reconnectGraceMs,
+  workerLeaseTtlMs,
+  workerLeaseGraceMs,
   now,
   log = () => {},
 }: {
@@ -279,9 +354,12 @@ export function startReconciler({
   mediaStore: MediaStore;
   mediaOutputStore?: MediaOutputStore;
   mediaApi: MediaApi;
+  workerLeaseStore: WorkerLeaseInspector;
   lock: ReconcilerLock;
   intervalMs: number;
   reconnectGraceMs?: number;
+  workerLeaseTtlMs?: number;
+  workerLeaseGraceMs?: number;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
 }): ReconcilerHandle {
@@ -310,12 +388,16 @@ export function startReconciler({
           mediaStore,
           mediaOutputStore,
           mediaApi,
+          workerLeaseStore,
           now,
           reconnectGraceMs,
+          workerLeaseTtlMs,
+          workerLeaseGraceMs,
         });
         if (
           summary.markedLive > 0 ||
           summary.markedEnding > 0 ||
+          summary.markedDegraded > 0 ||
           summary.finalized > 0 ||
           summary.cleanedBindings > 0
         ) {

@@ -118,6 +118,7 @@ services:
       RUN_OUTBOX_DISPATCHER: "true"
       WORKER_HOOK_SECRET: ${WORKER_HOOK_SECRET:?WORKER_HOOK_SECRET is required}
       WORKER_LEASE_TTL_MS: ${WORKER_LEASE_TTL_MS:-15000}
+      WORKER_LEASE_GRACE_MS: ${WORKER_LEASE_GRACE_MS:-30000}
     volumes:
       - type: bind
         source: ./server
@@ -332,6 +333,7 @@ services:
       RUN_OUTBOX_DISPATCHER: "true"
       WORKER_HOOK_SECRET: ${WORKER_HOOK_SECRET:?WORKER_HOOK_SECRET is required}
       WORKER_LEASE_TTL_MS: ${WORKER_LEASE_TTL_MS:-15000}
+      WORKER_LEASE_GRACE_MS: ${WORKER_LEASE_GRACE_MS:-30000}
     depends_on:
       postgres:
         condition: service_healthy

@@ -26,6 +26,7 @@ export type Config = {
   runOutboxDispatcher: boolean;
   workerHookSecret: string;
   workerLeaseTtlMs: number;
+  workerLeaseGraceMs: number;
 };
 
 const emptyToUndefined = (value: unknown) => (value === "" ? undefined : value);
@@ -134,6 +135,10 @@ const envSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().min(3000).max(120_000).default(15_000),
   ),
+  WORKER_LEASE_GRACE_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(0).max(300_000).default(30_000),
+  ),
 });
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -170,5 +175,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     runOutboxDispatcher: value.RUN_OUTBOX_DISPATCHER === "true",
     workerHookSecret: value.WORKER_HOOK_SECRET,
     workerLeaseTtlMs: value.WORKER_LEASE_TTL_MS,
+    workerLeaseGraceMs: value.WORKER_LEASE_GRACE_MS,
   };
 }

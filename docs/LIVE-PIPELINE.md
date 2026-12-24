@@ -440,7 +440,15 @@ gets `409 lease_conflict`; stale heartbeat/release tokens get `409 lease_lost`.
 Set `WORKER_ID`, `WORKER_LEASE_TTL_MS`, `FAKE_WORK_MS`, and `FAKE_BLOCK_MS` to
 tune the smoke run. The lease endpoints require `x-worker-secret` and a private
 peer address (strict IPv4/IPv6 parsing; malformed/spoofed values are rejected),
-so keep the API and worker on the private network.
+so keep the API and worker on the private network. On the API side, the
+reconciler uses `WORKER_LEASE_GRACE_MS` (default `30000`, server-only) to detect
+a crashed worker: a `live` session whose previously seen lease has been absent
+for `WORKER_LEASE_TTL_MS + WORKER_LEASE_GRACE_MS` becomes `degraded` with
+`worker_lease_expired`; one that never acquired a lease becomes `degraded` with
+`worker_lease_missing` after `WORKER_LEASE_GRACE_MS` since its last event or
+start. Lease inspection is non-mutating and ignores leases for stale attempts;
+`degraded`, `ending`, `ingesting`, and `transcoding` sessions are not
+lease-checked.
 
 Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 `worker/` with `worker/.env.example` values exported):
@@ -547,8 +555,11 @@ Worker behavior in `worker/src/`:
       bounded error code only while the worker still holds the lease; stale,
       shutdown, session-ended, and lease-lost outcomes do not report (server +
       worker tests).
-- [ ] Worker crash/lease-expiry detection: a dead worker that never reports is
-      not yet reflected in session state until the session/path ends.
+- [x] Worker crash/lease-expiry detection: a dead worker that never reports is
+      detected by the reconciler via the non-mutating lease marker and moves a
+      live session to `degraded` (`worker_lease_expired` after TTL + grace, or
+      `worker_lease_missing` when no lease was ever seen after grace); stale
+      attempts are ignored and already degraded sessions are untouched.
 - [x] Capped H.264 High/AAC-LC ladder (1080p60/720p60/480p30/360p30 max),
       fMP4 segments, per-run dirs, worker-generated master with
       `FRAME-RATE`/accurate `CODECS`, and atomic playlist writes are implemented

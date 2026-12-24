@@ -270,6 +270,7 @@ Redis keys (examples, namespaced):
 - `stream:jobs` — Redis Stream of transcode command jobs (`transcode.start`, group `workers`); at-least-once delivery with ACK
 - `worker:lease:{session_id}` — TTL lease hash (`owner`, `attempt`, `fence`) for the session's active worker
 - `worker:fence:{session_id}` — monotonic fencing counter; each new lease owner gets a higher token
+- `worker:lease-seen:{session_id}` — last successful acquire/renew/release timestamp (1h TTL) used by the reconciler to detect missing/expired worker leases without mutating the lease
 - `presence:viewers:{stream_id}` — approximate viewer tracking (later)
 - `ratelimit:{scope}:{id}` — counters (later)
 
@@ -416,7 +417,7 @@ hardware:
 | Postgres down | Control plane degrades; existing media path unaffected; new auth/state changes fail; reconcile when back |
 | Redis down | Origin serves active playback from its bounded local mapping cache; new auth bindings fail, reconciler pauses, queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
 | MediaMTX/ingest node down | Publishers drop and must reconnect to an available node; workers see input failure and retry/degrade |
-| Worker/FFmpeg crash | Supervisor restarts into a new attempt with backoff/master swap; a terminal failure report marks the session `degraded` while the lease is held; lease expiry is detected later; alert |
+| Worker/FFmpeg crash | Supervisor restarts into a new attempt with backoff/master swap; a terminal failure report marks the session `degraded` while the lease is held; otherwise the reconciler sees the lease absent after TTL + grace and marks the live session `degraded`; alert |
 | Media node (worker+origin) down | Session ends/restarts on another media node with a new path; playback info updates; players reload |
 | Origin disk full | Stop accepting new segments before 100%; sweeper evicts old window; alert |
 | CDN issue | Fallback to origin or second CDN later; player retries |
@@ -531,7 +532,8 @@ should become an integration test or a runbook item as the feature lands.
 - API/DB/Redis outage during stream start: retryable jobs via outbox, reconcile.
 - Long-running jobs: leases/fencing refreshed by heartbeat, not unacked Redis
   messages held for hours; duplicate/stale workers refused.
-- Worker/node crash: lease expiry, new attempt/new media node, orphan cleanup.
+- Worker/node crash: reconciler detects the expired/missing lease and degrades
+  the live session; new attempt/new media node and orphan cleanup.
 - Viewers joining before all renditions exist: worker master lists only ready
   variants and updates atomically.
 - Recording/VOD: continuous segment upload during the stream; never reconstruct

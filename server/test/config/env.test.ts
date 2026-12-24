@@ -29,6 +29,7 @@ describe("loadConfig", () => {
     expect(config.outboxIntervalMs).toBe(1000);
     expect(config.runOutboxDispatcher).toBe(true);
     expect(config.workerLeaseTtlMs).toBe(15_000);
+    expect(config.workerLeaseGraceMs).toBe(30_000);
     expect(config.workerHookSecret).toBe("w".repeat(32));
   });
 
@@ -90,6 +91,12 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, WORKER_LEASE_TTL_MS: "121000" })).toThrow(
       "WORKER_LEASE_TTL_MS",
     );
+    expect(() => loadConfig({ ...base, WORKER_LEASE_GRACE_MS: "-1" })).toThrow(
+      "WORKER_LEASE_GRACE_MS",
+    );
+    expect(() => loadConfig({ ...base, WORKER_LEASE_GRACE_MS: "301000" })).toThrow(
+      "WORKER_LEASE_GRACE_MS",
+    );
   });
 
   test("normalizes URLs and CSV origins", () => {
@@ -104,6 +111,7 @@ describe("loadConfig", () => {
       OUTBOX_POLL_INTERVAL_MS: "2500",
       RUN_OUTBOX_DISPATCHER: "false",
       WORKER_LEASE_TTL_MS: "30000",
+      WORKER_LEASE_GRACE_MS: "45000",
     });
     expect(config.corsOrigins).toEqual(["https://a.example", "https://b.example"]);
     expect(config.publicIngest.rtmp).toBe("rtmp://ingest.example:1935");
@@ -114,5 +122,6 @@ describe("loadConfig", () => {
     expect(config.outboxIntervalMs).toBe(2500);
     expect(config.runOutboxDispatcher).toBe(false);
     expect(config.workerLeaseTtlMs).toBe(30_000);
+    expect(config.workerLeaseGraceMs).toBe(45_000);
   });
 });

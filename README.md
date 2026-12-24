@@ -201,6 +201,7 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `RECONNECT_GRACE_MS` | no | `15000` | Time a live session waits in `ending` for an encoder reconnect before finalizing |
 | `OUTBOX_POLL_INTERVAL_MS` | no | `1000` | Outbox dispatcher poll interval |
 | `WORKER_LEASE_TTL_MS` | no | `15000` | Redis worker lease TTL refreshed by heartbeats |
+| `WORKER_LEASE_GRACE_MS` | no | `30000` | Extra time the reconciler waits after a worker lease disappears before marking a live session `degraded` |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | no | `ffmpeg` / `ffprobe` | Worker binaries inside the container |
 | `HLS_SEGMENT_DURATION_SECONDS` / `HLS_PLAYLIST_SIZE` / `HLS_RETENTION_SEGMENTS` | no | `2` / `30` / `10` | Worker segment length, live playlist window, and extra segments kept on disk |
 | `SWEEPER_INTERVAL_MS` / `ATTEMPT_RETENTION_MS` / `SESSION_RETENTION_MS` / `TEMP_FILE_MAX_AGE_MS` | no | `15000` / `300000` / `1800000` / `600000` | Worker output cleanup schedule and retention windows |
@@ -219,7 +220,8 @@ Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
 `PORT`, `HOST`, `MEDIA_API_URL` (`http://media-dev:9997` or
 `http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`),
 `MEDIA_EVENT_SECRET`, `MEDIA_EVENT_REPLAY_WINDOW_MS`, `RUN_RECONCILER=true`,
-and `RUN_OUTBOX_DISPATCHER=true`. The media services receive
+`RUN_OUTBOX_DISPATCHER=true`, `WORKER_LEASE_TTL_MS`, and
+`WORKER_LEASE_GRACE_MS`. The media services receive
 `MEDIA_EVENT_URL` (`http://backend-dev:8000/internal/hooks/ingest` or the prod
 equivalent) and `MEDIA_EVENT_SECRET`. The origin receives
 `REDIS_URL`, `HLS_ROOT=/hls`, and
@@ -400,12 +402,20 @@ private-network peer (strict IPv4/IPv6 parsing covers loopback, RFC1918,
 link-local, ULA, link-local IPv6, and IPv4-mapped forms); they are not meant to
 be exposed publicly. The acquire
 endpoint keys leases by `worker:lease:<sessionId>` with a monotonic
-`worker:fence:<sessionId>` counter in Redis. Acquire rejects missing/inactive
-sessions, attempt mismatches, and conflicting workers; the lease TTL is
-`WORKER_LEASE_TTL_MS`. The non-mutating status check verifies the exact
-owner/attempt/fence without extending the TTL, then conditionally updates
-`live|degraded -> degraded` with a bounded error code (`preflight_rejected`,
-`probe_failed`, or `transcoder_failed`). Nothing in a lease response or
+`worker:fence:<sessionId>` counter in Redis and updates a
+`worker:lease-seen:<sessionId>` activity timestamp atomically in the same Lua
+scripts. Acquire rejects missing/inactive sessions, attempt mismatches, and
+conflicting workers; the lease TTL is `WORKER_LEASE_TTL_MS`. The non-mutating
+status check verifies the exact owner/attempt/fence without extending the TTL,
+then conditionally updates `live|degraded -> degraded` with a bounded error code
+(`preflight_rejected`, `probe_failed`, or `transcoder_failed`). The reconciler
+also inspects each live session's lease and marks `live -> degraded` with
+`worker_lease_expired` once a previously seen lease has been absent for
+`WORKER_LEASE_TTL_MS + WORKER_LEASE_GRACE_MS`, or `worker_lease_missing` when
+no lease was ever seen and the session has been live for
+`WORKER_LEASE_GRACE_MS` since its last event/start. Already degraded sessions
+and non-live states are left untouched, and a lease only counts when its
+attempt matches the session attempt. Nothing in a lease response or
 transcode payload reveals the stream key — workers resolve the internal ingest
 path from `hls:session:<sessionId>` in Redis.
 
@@ -563,9 +573,10 @@ docker compose --profile dev exec redis \
 Live Redis state: `hls:session:<sessionId>` (internal ingest path, TTL),
 `hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL),
 `reconciler:stream-sessions:<mediaNodeId>` (reconciler lock), `stream:jobs`
-(transcode command stream consumed by group `workers`), and
+(transcode command stream consumed by group `workers`),
 `worker:lease:<sessionId>` / `worker:fence:<sessionId>` (worker ownership TTL
-and monotonic fencing counter).
+and monotonic fencing counter), and `worker:lease-seen:<sessionId>` (last
+lease acquire/renew/release timestamp for reconciler crash detection, 1h TTL).
 
 ### Reset data
 
@@ -817,6 +828,7 @@ cd worker && bun run typecheck && bun test
 - [x] 3–4 rendition HLS ladder, fMP4, worker-generated master, atomic writes, sweeper
 - [x] Signed ingest hook shipper + webhook dedupe (custom Alpine media image; reconciler remains fallback)
 - [x] Lease-fenced worker failure reporting marks live sessions `degraded` with bounded error codes
+- [x] Reconciler detects crashed workers via missing/expired leases and marks live sessions `degraded` (`worker_lease_missing` / `worker_lease_expired`)
 - [ ] Caddy/nginx origin option alongside/replacing the Bun origin for TLS/CDN features
 - [ ] Quality selector, long-run soak test, FFmpeg crash recovery
 

@@ -145,8 +145,10 @@ export type ActiveSessionSummary = {
   id: string;
   channelId: string;
   status: StreamSessionStatus;
+  attempt: number;
   startedAt: Date;
   endingAt: Date | null;
+  lastEventAt: Date | null;
 };
 
 export async function listActiveSessions(
@@ -159,8 +161,10 @@ export async function listActiveSessions(
       id: streamSessions.id,
       channelId: streamSessions.channelId,
       status: streamSessions.status,
+      attempt: streamSessions.attempt,
       startedAt: streamSessions.startedAt,
       endingAt: streamSessions.endingAt,
+      lastEventAt: streamSessions.lastEventAt,
     })
     .from(streamSessions)
     .where(ingestNode ? and(active, eq(streamSessions.ingestNode, ingestNode)) : active);

@@ -47,9 +47,12 @@ const reconciler: ReconcilerHandle | null = config.runReconciler
       mediaStore,
       mediaOutputStore,
       mediaApi,
+      workerLeaseStore,
       lock: new RedisReconcilerLock(redis, `reconciler:stream-sessions:${config.mediaNodeId}`),
       intervalMs: config.reconcilerIntervalMs,
       reconnectGraceMs: config.reconnectGraceMs,
+      workerLeaseTtlMs: config.workerLeaseTtlMs,
+      workerLeaseGraceMs: config.workerLeaseGraceMs,
       log,
     })
   : null;

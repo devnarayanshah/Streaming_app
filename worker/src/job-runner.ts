@@ -32,6 +32,12 @@ export type JobRunnerDeps = {
   now?: () => number;
 };
 
+const TERMINAL_LEASE_REJECTIONS = new Set([
+  "session_not_found",
+  "session_not_active",
+  "attempt_mismatch",
+]);
+
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "unknown";
 }
@@ -109,12 +115,22 @@ export function createJobProcessor(deps: JobRunnerDeps): ProcessJob {
         });
         return { action: "pending", reason: "lease_conflict" };
       }
-      deps.log.warn("worker lease rejected; acknowledging job", {
+      if (acquired.code && TERMINAL_LEASE_REJECTIONS.has(acquired.code)) {
+        deps.log.warn("worker lease rejected; acknowledging job", {
+          ...baseMeta,
+          status: acquired.status,
+          code: acquired.code,
+        });
+        return { action: "ack" };
+      }
+      // Non-terminal rejections (bad/missing secret, validation errors,
+      // unknown 4xx) must not silently drop the job; reclaim/retry later.
+      deps.log.warn("worker lease rejected; leaving job pending", {
         ...baseMeta,
         status: acquired.status,
         code: acquired.code,
       });
-      return { action: "ack" };
+      return { action: "pending", reason: "lease_rejected" };
     }
 
     const lease = acquired.lease;

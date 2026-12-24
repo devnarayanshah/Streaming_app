@@ -68,6 +68,30 @@ export function isSafeNestedFilePath(file: string): boolean {
   return isSafeFileName(leaf);
 }
 
+export function workerRunFromFilePath(file: string): number | null {
+  const segments = file.split("/");
+  if (segments.length !== 3) return null;
+  const [run, variant, leaf] = segments;
+  if (!run || !variant || !leaf) return null;
+  if (!RUN_RE.test(run) || !VARIANT_RE.test(variant)) return null;
+  if (!isSafeFileName(leaf)) return null;
+  const value = Number(run);
+  return Number.isSafeInteger(value) && value >= 1 ? value : null;
+}
+
+export function extractMasterRuns(masterText: string): Set<number> {
+  const runs = new Set<number>();
+  for (const rawLine of masterText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const match = /^([1-9][0-9]{0,5})\/([0-9]{1,3})\/index\.m3u8$/.exec(line);
+    if (!match?.[1] || !match[2]) continue;
+    const run = Number(match[1]);
+    if (Number.isSafeInteger(run) && run >= 1) runs.add(run);
+  }
+  return runs;
+}
+
 export function validateMediaPath(value: string | null): string | null {
   if (!value) return null;
   return MEDIA_PATH_RE.test(value) ? value : null;

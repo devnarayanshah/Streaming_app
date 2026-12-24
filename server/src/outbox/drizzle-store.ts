@@ -1,4 +1,4 @@
-import { asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { outbox } from "../db/schema";
 import type { OutboxRow, OutboxStore, OutboxTransaction } from "./dispatcher";
@@ -9,7 +9,7 @@ export class DrizzleOutboxStore implements OutboxStore {
   async withTransaction<T>(fn: (tx: OutboxTransaction) => Promise<T>): Promise<T> {
     return this.db.transaction(async (tx) => {
       const transaction: OutboxTransaction = {
-        async lockPending(limit: number): Promise<OutboxRow[]> {
+        async lockPending(limit: number, now: Date): Promise<OutboxRow[]> {
           const rows = await tx
             .select({
               id: outbox.id,
@@ -19,8 +19,14 @@ export class DrizzleOutboxStore implements OutboxStore {
               createdAt: outbox.createdAt,
             })
             .from(outbox)
-            .where(isNull(outbox.publishedAt))
-            .orderBy(asc(outbox.createdAt), asc(outbox.id))
+            .where(
+              and(
+                isNull(outbox.publishedAt),
+                isNull(outbox.failedAt),
+                lte(outbox.nextAttemptAt, now),
+              ),
+            )
+            .orderBy(asc(outbox.nextAttemptAt), asc(outbox.createdAt), asc(outbox.id))
             .limit(limit)
             .for("update", { skipLocked: true });
           return rows;
@@ -35,12 +41,14 @@ export class DrizzleOutboxStore implements OutboxStore {
             })
             .where(eq(outbox.id, id));
         },
-        async markFailed(id: number, error: string): Promise<void> {
+        async markFailed(id: number, failure): Promise<void> {
           await tx
             .update(outbox)
             .set({
               attempts: sql`${outbox.attempts} + 1`,
-              lastError: error,
+              lastError: failure.error,
+              nextAttemptAt: failure.retryAt ?? failure.now,
+              failedAt: failure.deadLetter ? failure.now : null,
             })
             .where(eq(outbox.id, id));
         },

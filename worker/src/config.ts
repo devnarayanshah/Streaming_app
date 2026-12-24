@@ -35,6 +35,17 @@ export type WorkerConfig = {
 const emptyToUndefined = (value: unknown) => (value === "" ? undefined : value);
 const stripTrailingSlashes = (value: string) => value.replace(/\/+$/, "");
 
+// The API validates worker IDs as 1..128 chars matching [A-Za-z0-9._:-]+.
+// Hostnames can contain other characters or make the default id too long, so
+// sanitize and clamp while preserving the pid suffix for uniqueness.
+export function defaultWorkerId(host: string, pid: number): string {
+  const suffix = `-${pid}`;
+  const rawHost = host.replace(/[^A-Za-z0-9._:-]/g, "-") || "host";
+  const maxHostLength = Math.max(1, 128 - "worker-".length - suffix.length);
+  const sanitizedHost = rawHost.slice(0, maxHostLength);
+  return `worker-${sanitizedHost}${suffix}`;
+}
+
 function hasProtocol(value: string, protocols: string[]): boolean {
   try {
     return protocols.includes(new URL(value).protocol);
@@ -129,7 +140,7 @@ export function loadWorkerConfig(
     redisUrl: value.REDIS_URL,
     workerApiUrl: value.WORKER_API_URL,
     workerHookSecret: value.WORKER_HOOK_SECRET,
-    workerId: value.WORKER_ID ?? `worker-${hostname()}-${process.pid}`,
+    workerId: value.WORKER_ID ?? defaultWorkerId(hostname(), process.pid),
     hlsRoot: value.HLS_ROOT,
     mediaRtspBaseUrl: value.MEDIA_RTSP_BASE_URL,
     ffmpegPath: value.FFMPEG_PATH,

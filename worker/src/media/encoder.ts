@@ -499,6 +499,8 @@ export async function superviseEncoding(
       });
     }
 
+    if (control.signal.aborted) break;
+
     let failure: EncoderProcessError | null = null;
     let runStartedAt: number | null = null;
     if (!diskOk) {
@@ -507,22 +509,6 @@ export async function superviseEncoding(
         "Not enough free disk space to start an encoder run",
       );
     } else {
-      maxRun = run;
-      runCount += 1;
-      runStartedAt = Date.now();
-      logger.info("encoder run starting", {
-        sessionId,
-        attempt,
-        run,
-        variants: deps.renditions.length,
-        source: {
-          width: deps.source.video.width,
-          height: deps.source.video.height,
-          fps: deps.source.video.fps,
-          hasAudio: deps.source.audio !== null,
-        },
-      });
-
       try {
         await ensureSessionRunDirs({
           hlsRoot: config.hlsRoot,
@@ -539,8 +525,24 @@ export async function superviseEncoding(
           },
         );
       }
+      if (control.signal.aborted) break;
 
-      if (!failure && !control.signal.aborted) {
+      if (!failure) {
+        maxRun = run;
+        runCount += 1;
+        runStartedAt = Date.now();
+        logger.info("encoder run starting", {
+          sessionId,
+          attempt,
+          run,
+          variants: deps.renditions.length,
+          source: {
+            width: deps.source.video.width,
+            height: deps.source.video.height,
+            fps: deps.source.video.fps,
+            hasAudio: deps.source.audio !== null,
+          },
+        });
         const outcome = await executeRun(run);
         if (outcome.kind === "aborted") break;
         failure = outcome.error;

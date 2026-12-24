@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client";
 import {
   channels,
@@ -289,6 +289,41 @@ export async function finalizeSession(
     .where(and(...conditions))
     .returning({ id: streamSessions.id });
   return Boolean(updated);
+}
+
+export async function listSessionsPendingBindingCleanup(
+  db: Db,
+  nodeId: string,
+  limit = 50,
+): Promise<Array<{ id: string }>> {
+  return db
+    .select({ id: streamSessions.id })
+    .from(streamSessions)
+    .where(
+      and(
+        eq(streamSessions.ingestNode, nodeId),
+        inArray(streamSessions.status, ["offline", "errored"]),
+        isNull(streamSessions.bindingsDeletedAt),
+      ),
+    )
+    .orderBy(asc(streamSessions.endedAt))
+    .limit(limit);
+}
+
+export async function markSessionBindingsCleaned(
+  db: Db,
+  sessionId: string,
+  now: Date = new Date(),
+): Promise<void> {
+  await db
+    .update(streamSessions)
+    .set({ bindingsDeletedAt: now })
+    .where(
+      and(
+        eq(streamSessions.id, sessionId),
+        isNull(streamSessions.bindingsDeletedAt),
+      ),
+    );
 }
 
 export async function findStreamWithSession(db: Db, streamId: string) {

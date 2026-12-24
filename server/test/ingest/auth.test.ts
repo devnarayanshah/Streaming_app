@@ -58,12 +58,18 @@ describe("isPrivateIp", () => {
   test("allows loopback and private ranges", () => {
     expect(isPrivateIp("127.0.0.1")).toBe(true);
     expect(isPrivateIp("::1")).toBe(true);
+    expect(isPrivateIp("::")).toBe(true);
     expect(isPrivateIp("::ffff:10.1.2.3")).toBe(true);
+    expect(isPrivateIp("::ffff:ac12:5")).toBe(true);
+    expect(isPrivateIp("169.254.10.20")).toBe(true);
     expect(isPrivateIp("10.0.0.5")).toBe(true);
     expect(isPrivateIp("172.16.0.1")).toBe(true);
     expect(isPrivateIp("172.31.255.254")).toBe(true);
     expect(isPrivateIp("192.168.1.10")).toBe(true);
     expect(isPrivateIp("fd12:3456::1")).toBe(true);
+    expect(isPrivateIp("fc00::1")).toBe(true);
+    expect(isPrivateIp("fe80::1")).toBe(true);
+    expect(isPrivateIp("febf:ffff::1")).toBe(true);
   });
 
   test("rejects public, malformed, and missing addresses", () => {
@@ -72,6 +78,12 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("192.169.1.1")).toBe(false);
     expect(isPrivateIp("not-an-ip")).toBe(false);
     expect(isPrivateIp("300.1.1.1")).toBe(false);
+    expect(isPrivateIp("fc")).toBe(false);
+    expect(isPrivateIp("fd-stream")).toBe(false);
+    expect(isPrivateIp("fe80")).toBe(false);
+    expect(isPrivateIp("::ffff:8.8.8.8")).toBe(false);
+    expect(isPrivateIp("2001:4860:4860::8888")).toBe(false);
+    expect(isPrivateIp("fec0::1")).toBe(false);
     expect(isPrivateIp(null)).toBe(false);
     expect(isPrivateIp(undefined)).toBe(false);
   });

@@ -214,6 +214,11 @@ Notes:
   info/master to move to the new run. If an encoder fails permanently, the
   worker releases the lease and deletes the output binding only if it still
   owns that exact `worker/<session_id>/<run>` value.
+- **Origin run scoping:** the origin serves nested worker files
+  (`<run>/<variant>/<file>`) only when the run matches the validated
+  `hls:output:<session_id>` binding or is still referenced by the current
+  `master.m3u8` during the brief master-swap/binding-CAS transition. Stale
+  run files are 404 even if they remain on disk.
 - Write files atomically (temp + rename). A viewer must never see a truncated
   playlist.
 - Master playlist must include `BANDWIDTH`, `RESOLUTION`, `FRAME-RATE`, and
@@ -241,12 +246,16 @@ Implemented origin (`origin/`) behavior:
 - Resolve `/hls/<sessionId>/...` from Redis. First check
   `hls:output:<sessionId>`: when it validates as `worker/<sessionId>/<run>`,
   serve the worker path `/hls/<sessionId>/<run>/<variant>/<file>` (master
-  `master.m3u8` or a worker variant path). Otherwise fall back to
+  `master.m3u8` or a worker variant path, scoped to the bound run or the run
+  referenced by current `master.m3u8` during a swap). If the output lookup
+  returns no valid binding, or the output lookup itself fails, fall back to
   `hls:session:<sessionId>` and serve the Phase 1 flat file from
-  `/<mediaPath>/<file>`. Validate the session ID is a UUID, the run/variant
-  segments are safe numeric directories, and file names are safe with allowed
-  media extensions (no traversal, no dotfiles); return 404 for unknown/ended
-  sessions and bad paths.
+  `/<mediaPath>/<file>` (return 503 only if both lookup paths fail). Validate
+  the session ID is a UUID, the run/variant segments are safe numeric
+  directories, and file names are safe with allowed media extensions (no
+  traversal, no dotfiles); return 404 for unknown/ended sessions and bad paths.
+- Health checks are `GET`/`HEAD` only (`405` with `Allow` for other methods);
+  `/health` returns `{"status":"ok"}` without a DB dependency.
 - `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`; `video/mp4` for
   `.m4s`/`.mp4`; `video/iso.segment` is acceptable for segment files.
 - Only `GET`, `HEAD`, `OPTIONS`; no autoindex, no directory listing; serve
@@ -254,7 +263,9 @@ Implemented origin (`origin/`) behavior:
 - CORS: allow configured origins (`CORS_ORIGINS`; `http://localhost:3000` in
   dev, `http://localhost:3001` in prod), `GET`/`HEAD`/`OPTIONS`, and the
   `Range` header. Reject/omit CORS for unknown origins and avoid wildcard
-  origins if signed cookies are added later.
+  origins if signed cookies are added later. Every response sends
+  `Vary: Origin`, including disallowed/no-Origin requests and cacheable
+  segments, because CORS headers depend on the request origin.
 - Ranges: single byte range (`206` with `Content-Range`, `Accept-Ranges`),
   which players use for init/segment requests; malformed ranges return 416.
 - Caching: playlists send `no-cache, no-store, must-revalidate` and errors send
@@ -411,14 +422,22 @@ bun run worker:fake   # uses REDIS_URL, WORKER_HOOK_SECRET, WORKER_API_URL
 
 When a session transitions `ingesting -> live`, the reconciler inserts a
 `transcode.start` outbox row; the dispatcher publishes it to `stream:jobs`. The
-fake worker consumes group `workers`, acquires `/internal/workers/lease`,
+outbox retries transient failures with exponential backoff (`1s` base, `60s`
+cap, `OUTBOX_MAX_ATTEMPTS=10`) via `next_attempt_at`; permanent
+`invalid_payload` errors and rows that exhaust attempts are dead-lettered via
+`failed_at` and excluded from pending selection so a bad row cannot block
+later jobs. Reconciler binding cleanup (media + output) is deferred-retried
+with `bindings_deleted_at`, including when there are no active sessions or
+MediaMTX is down, and marked cleaned only after both deletions succeed.
+The fake worker consumes group `workers`, acquires `/internal/workers/lease`,
 heartbeats every `WORKER_LEASE_TTL_MS / 3` (capped at 2s), resolves the
 session's internal binding from `hls:session:<sessionId>` without logging it,
 simulates `FAKE_WORK_MS` of work, releases the lease, and ACKs. A second worker
 gets `409 lease_conflict`; stale heartbeat/release tokens get `409 lease_lost`.
 Set `WORKER_ID`, `WORKER_LEASE_TTL_MS`, `FAKE_WORK_MS`, and `FAKE_BLOCK_MS` to
 tune the smoke run. The lease endpoints require `x-worker-secret` and a private
-peer address, so keep the API and worker on the private network.
+peer address (strict IPv4/IPv6 parsing; malformed/spoofed values are rejected),
+so keep the API and worker on the private network.
 
 Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 `worker/` with `worker/.env.example` values exported):
@@ -427,7 +446,7 @@ Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 cd worker
 bun install
 bun run start                 # or: bun run dev
-bun run typecheck && bun test # 109 tests including real-FFmpeg integration
+bun run typecheck && bun test # 111 tests including real-FFmpeg integration
 ```
 
 Worker behavior in `worker/src/`:
@@ -440,11 +459,17 @@ Worker behavior in `worker/src/`:
   validates the internal media path, acquires/renews/releases the lease via
   `lease.ts`, probes the RTSP URL with retries, builds and encodes the ladder,
   and maps outcomes: shutdown/transient failures leave the stream entry pending,
-  terminal/owned outcomes ACK it. Raw stderr/argv is redacted before logs.
+  terminal/owned outcomes ACK it. Lease acquire rejections ACK only terminal
+  `session_not_found`/`session_not_active`/`attempt_mismatch`; `lease_conflict`,
+  bad/missing credentials, validation failures, and unknown rejections remain
+  pending for reclaim. Raw stderr/argv is redacted before logs.
 - `media/` contains `probe.ts`, `ladder.ts` (capped H.264 High/AAC-LC ladder,
   level/codec/bitrate derivation), `ffmpeg-args.ts`, `encoder.ts` (process
   groups, progress parsing, restart/backoff, healthy-run reset, fresh-lease
-  publish), atomic playlist/file helpers, and playlist validation.
+  publish, abort-before-run checks during disk/setup), atomic playlist/file
+  helpers, and playlist validation.
+- `config.ts` sanitizes and clamps the default `WORKER_ID`
+  (`worker-<hostname>-<pid>`) to the API's 128-character pattern.
 - `bindings.ts` implements session/output key validation and the Lua CAS for
   publishing/deleting `hls:output:<sessionId>`; `sweeper.ts` enforces retention
   and disk watermarks.
@@ -481,7 +506,15 @@ Worker behavior in `worker/src/`:
 ### Transcode and packaging
 
 - [x] Worker lease/fencing contract rejects conflicting workers and stale
-      tokens; fake worker consumes `stream:jobs`, heartbeats, releases, and ACKs.
+      tokens (worker only ACKs terminal session/attempt rejections); fake worker
+      consumes `stream:jobs`, heartbeats, releases, and ACKs.
+- [x] Abort during disk checks/output setup stops before starting an encoder
+      run; default worker IDs are sanitized/clamped to the API pattern (worker
+      unit tests).
+- [x] Outbox transient failures back off exponentially without blocking due
+      rows; permanent payload errors and exhausted retries dead-letter and are
+      skipped. Reconciler binding deletion failures are retried until media and
+      output bindings are both cleaned (server unit tests).
 - [x] Real worker consumes `stream:jobs` with own-pending drain and
       `XAUTOCLAIM`, resolves `hls:session:<sessionId>` without logging the key,
       probes sources, and maps terminal/transient outcomes to ACK/pending.
@@ -517,7 +550,9 @@ Worker behavior in `worker/src/`:
 ### Delivery and playback
 
 - [x] CORS works from the configured origins; wrong origins are rejected
-      (origin unit tests).
+      (origin unit tests). Every response includes `Vary: Origin`; output lookup
+      failures fall back to the Phase 1 binding; nested worker files are limited
+      to the bound run or the active master's run (origin unit tests).
 - [x] Playlist cache headers are short (`no-cache, no-store, must-revalidate`);
       worker segments are immutable and long-lived (`31536000, immutable`);
       Phase 1 segments remain `max-age=300` (origin unit tests).

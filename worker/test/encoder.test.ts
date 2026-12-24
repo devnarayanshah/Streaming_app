@@ -322,6 +322,38 @@ describe("superviseEncoding", () => {
     }
   });
 
+  test("does not start a run when aborted during the disk check", async () => {
+    const root = await makeTempDir();
+    try {
+      const { deps, control, log } = await baseDeps({ root });
+      deps.sweeper = {
+        ensureDiskSpace: async () => {
+          control.abort("shutdown");
+          return { ok: true, freeBytes: 1024 };
+        },
+      };
+      let runs = 0;
+      deps.runFfmpeg = async () => {
+        runs += 1;
+      };
+
+      const result = await superviseEncoding(deps);
+      expect(result).toEqual({
+        kind: "aborted",
+        reason: "shutdown",
+        runs: 0,
+        lastPublishedRun: null,
+      });
+      expect(runs).toBe(0);
+      expect(await pathExists(sessionDir(root, sessionId))).toBe(false);
+      expect(
+        log.entries.some((entry) => entry.message === "encoder run starting"),
+      ).toBe(false);
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
   test("does not start FFmpeg and fails when disk space is insufficient", async () => {
     const root = await makeTempDir();
     try {

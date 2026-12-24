@@ -8,6 +8,8 @@ import type { MediaStore } from "../media/store";
 import {
   finalizeSession,
   listActiveSessions,
+  listSessionsPendingBindingCleanup,
+  markSessionBindingsCleaned,
   markSessionEnding,
   markSessionLive,
 } from "../streams/service";
@@ -85,6 +87,24 @@ export function planSessionReconciliation(input: ReconciliationInput): Reconcili
   return { action: "none" };
 }
 
+export type ReconcileServices = {
+  listActiveSessions: typeof listActiveSessions;
+  listSessionsPendingBindingCleanup: typeof listSessionsPendingBindingCleanup;
+  markSessionLive: typeof markSessionLive;
+  markSessionEnding: typeof markSessionEnding;
+  finalizeSession: typeof finalizeSession;
+  markSessionBindingsCleaned: typeof markSessionBindingsCleaned;
+};
+
+const defaultReconcileServices: ReconcileServices = {
+  listActiveSessions,
+  listSessionsPendingBindingCleanup,
+  markSessionLive,
+  markSessionEnding,
+  finalizeSession,
+  markSessionBindingsCleaned,
+};
+
 export type ReconcileDeps = {
   db: Db;
   nodeId: string;
@@ -94,6 +114,7 @@ export type ReconcileDeps = {
   now?: () => Date;
   reconnectGraceMs?: number;
   log?: (message: string, meta?: Record<string, unknown>) => void;
+  services?: Partial<ReconcileServices>;
 };
 
 export type ReconcileSummary = {
@@ -101,26 +122,88 @@ export type ReconcileSummary = {
   markedLive: number;
   markedEnding: number;
   finalized: number;
+  cleanedBindings: number;
 };
 
+async function cleanupSessionBindings(
+  deps: ReconcileDeps,
+  services: ReconcileServices,
+  sessionId: string,
+  now: Date,
+): Promise<boolean> {
+  let ok = true;
+  try {
+    await deps.mediaStore.deleteSessionMediaPath(sessionId);
+  } catch (error) {
+    ok = false;
+    deps.log?.("failed to delete media binding", {
+      sessionId,
+      name: error instanceof Error ? error.name : "unknown",
+    });
+  }
+  if (deps.mediaOutputStore) {
+    try {
+      await deps.mediaOutputStore.deleteSessionOutputPath(sessionId);
+    } catch (error) {
+      ok = false;
+      deps.log?.("failed to delete media output binding", {
+        sessionId,
+        name: error instanceof Error ? error.name : "unknown",
+      });
+    }
+  }
+  if (ok) {
+    try {
+      await services.markSessionBindingsCleaned(deps.db, sessionId, now);
+    } catch (error) {
+      deps.log?.("failed to mark session bindings cleaned", {
+        sessionId,
+        name: error instanceof Error ? error.name : "unknown",
+      });
+    }
+  }
+  return ok;
+}
+
 export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSummary> {
+  const services: ReconcileServices = {
+    ...defaultReconcileServices,
+    ...deps.services,
+  };
   const summary: ReconcileSummary = {
     checked: 0,
     markedLive: 0,
     markedEnding: 0,
     finalized: 0,
+    cleanedBindings: 0,
   };
-  const sessions = await listActiveSessions(deps.db, deps.nodeId);
+  const sessions = await services.listActiveSessions(deps.db, deps.nodeId);
+  const now = deps.now?.() ?? new Date();
+
+  // Finalized sessions whose binding deletion previously failed are retried
+  // here instead of leaving stale Redis mappings until their 7-day TTL.
+  // Cleanup runs even when there are no active sessions or MediaMTX is down.
+  const pendingCleanup = await services.listSessionsPendingBindingCleanup(
+    deps.db,
+    deps.nodeId,
+  );
+  const activeIds = new Set(sessions.map((session) => session.id));
+  for (const session of pendingCleanup) {
+    if (activeIds.has(session.id)) continue;
+    if (await cleanupSessionBindings(deps, services, session.id, now)) {
+      summary.cleanedBindings += 1;
+    }
+  }
+
   if (sessions.length === 0) {
     return summary;
   }
 
-  // If MediaMTX is unreachable, let the error bubble up and leave sessions
-  // untouched. Marking streams offline during a control-plane blip would be
-  // worse than waiting one more cycle.
+  // If MediaMTX is unreachable, let the error bubble up and leave active
+  // sessions untouched. Marking streams offline during a control-plane blip
+  // would be worse than waiting one more cycle.
   const paths = await deps.mediaApi.listPaths();
   const pathReady = new Map(paths.map((path) => [path.name, path.ready]));
-  const now = deps.now?.() ?? new Date();
 
   for (const session of sessions) {
     summary.checked += 1;
@@ -137,14 +220,14 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     });
 
     if (plan.action === "mark_live") {
-      if ((await markSessionLive(deps.db, session.id)).updated) {
+      if ((await services.markSessionLive(deps.db, session.id)).updated) {
         summary.markedLive += 1;
       }
       continue;
     }
 
     if (plan.action === "mark_ending") {
-      if (await markSessionEnding(deps.db, session.id, now)) {
+      if (await services.markSessionEnding(deps.db, session.id, now)) {
         summary.markedEnding += 1;
       }
       continue;
@@ -155,25 +238,18 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
         session.status === "ending"
           ? { status: session.status, endingAt: session.endingAt }
           : { status: session.status };
-      if (await finalizeSession(deps.db, session.id, plan.status, plan.error, expected)) {
+      if (
+        await services.finalizeSession(
+          deps.db,
+          session.id,
+          plan.status,
+          plan.error,
+          expected,
+        )
+      ) {
         summary.finalized += 1;
-        try {
-          await deps.mediaStore.deleteSessionMediaPath(session.id);
-        } catch (error) {
-          deps.log?.("failed to delete media binding", {
-            sessionId: session.id,
-            name: error instanceof Error ? error.name : "unknown",
-          });
-        }
-        if (deps.mediaOutputStore) {
-          try {
-            await deps.mediaOutputStore.deleteSessionOutputPath(session.id);
-          } catch (error) {
-            deps.log?.("failed to delete media output binding", {
-              sessionId: session.id,
-              name: error instanceof Error ? error.name : "unknown",
-            });
-          }
+        if (await cleanupSessionBindings(deps, services, session.id, now)) {
+          summary.cleanedBindings += 1;
         }
       }
     }
@@ -237,7 +313,12 @@ export function startReconciler({
           now,
           reconnectGraceMs,
         });
-        if (summary.markedLive > 0 || summary.markedEnding > 0 || summary.finalized > 0) {
+        if (
+          summary.markedLive > 0 ||
+          summary.markedEnding > 0 ||
+          summary.finalized > 0 ||
+          summary.cleanedBindings > 0
+        ) {
           log("reconciled stream sessions", { ...summary });
         }
       } catch (error) {

@@ -382,7 +382,9 @@ consistent JSON shape.
 | `POST` | `/internal/workers/release` | Release a worker lease; stale fencing tokens return `409 lease_lost` |
 
 Worker routes require the `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a
-private-network peer; they are not meant to be exposed publicly. The acquire
+private-network peer (strict IPv4/IPv6 parsing covers loopback, RFC1918,
+link-local, ULA, link-local IPv6, and IPv4-mapped forms); they are not meant to
+be exposed publicly. The acquire
 endpoint keys leases by `worker:lease:<sessionId>` with a monotonic
 `worker:fence:<sessionId>` counter in Redis. Acquire rejects missing/inactive
 sessions, attempt mismatches, and conflicting workers; the lease TTL is
@@ -423,8 +425,11 @@ When the reconciler moves a session `ingesting -> live`, it inserts a
 payload contains only IDs, attempt, and ingest node — never the stream key.
 An outbox dispatcher claims pending rows with `FOR UPDATE SKIP LOCKED` and
 publishes them to the Redis Stream `stream:jobs`; delivery is at-least-once
-and workers deduplicate via their session/attempt lease. Resuming an `ending`
-session does not enqueue a second job.
+and workers deduplicate via their session/attempt lease. Transient publish or
+validation failures retry with exponential backoff (`1s` base, `60s` cap, `10`
+attempts); permanent `invalid_payload` failures and exhausted rows are
+dead-lettered (`failed_at`) and skipped so they cannot block later jobs.
+Resuming an `ending` session does not enqueue a second job.
 
 A fake worker exercises the full contract locally:
 
@@ -462,6 +467,11 @@ same stream and writes actual HLS:
   permanent failure, and uses a periodic sweeper to remove expired segments,
   old runs, inactive session dirs, and stale temp files while enforcing
   `MIN_FREE_DISK_BYTES`.
+- Leaves jobs pending rather than ACKing on `lease_conflict`, bad/missing
+  worker credentials, or validation errors; only terminal session/attempt
+  rejections are acknowledged. Aborts before creating a run when shutdown or
+  an abort arrives during disk checks/setup. The default `WORKER_ID` is
+  sanitized and clamped to the server's 128-character worker-id pattern.
 
 ---
 
@@ -490,12 +500,16 @@ bun run db:seed -- --rotate  # rotate key and print the new key once
 
 Tables so far: `channels`, `stream_keys` (SHA-256 hashes, no raw keys),
 `streams`, `stream_sessions` (status, ingest/media node, error, timestamps,
-plus `ending_at` for reconnect grace), `outbox` (atomically written
-`transcode.start` jobs), plus `webhook_events`/`recordings` for later phases.
+plus `ending_at` for reconnect grace and `bindings_deleted_at` for binding
+cleanup retries), `outbox` (atomically written `transcode.start` jobs, with
+`next_attempt_at` retry scheduling and `failed_at` dead-letter marker), plus
+`webhook_events`/`recordings` for later phases.
 Session status moves `ingesting -> live` via the per-node reconciler, and
 `live|degraded -> ending -> live` resumes within the grace window or is
 finalized `offline|errored` after it; the Redis mapping is removed when a
-session finalizes. The worker output binding `hls:output:<sessionId>` is
+session finalizes, and failures deleting media/output bindings are retried on
+later reconcile passes (even with no active sessions or MediaMTX down) until
+both deletions succeed. The worker output binding `hls:output:<sessionId>` is
 removed when the session has no active worker.
 
 ### Redis
@@ -647,6 +661,8 @@ version:
   passthrough in Phase 1, auth HTTP hook, internal API/metrics.
 - **Origin (`origin/`)** — Bun service resolving `/hls/<sessionId>/...`
   through Redis and serving the shared HLS volume with CORS/range/cache rules.
+  Always sends `Vary: Origin`; when an output lookup fails it falls back to the
+  Phase 1 media binding and returns 503 only if both lookup paths fail.
   CDN in front in production. Segments never go through the API; the stream
   key never appears in playback URLs.
 - **FFmpeg worker (`worker/`)** — one supervised encoder per live session,

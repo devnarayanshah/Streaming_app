@@ -1,12 +1,14 @@
 import {
   cacheControlFor,
   contentTypeFor,
+  extractMasterRuns,
   parseHlsRequest,
   parseRangeHeader,
   resolveHlsFilePath,
   resolveWorkerHlsFilePath,
   validateMediaPath,
   validateWorkerOutputPath,
+  workerRunFromFilePath,
 } from "./hls";
 
 export type HandlerOptions = {
@@ -17,7 +19,10 @@ export type HandlerOptions = {
 };
 
 function corsHeaders(origin: string | null, allowedOrigins: string[]): Record<string, string> {
-  if (!origin || !allowedOrigins.includes(origin)) return {};
+  // CORS headers depend on the request Origin, so every response (including
+  // disallowed/no-Origin responses and cacheable segments) must Vary: Origin
+  // to keep shared caches from serving one origin's headers to another.
+  if (!origin || !allowedOrigins.includes(origin)) return { vary: "Origin" };
   return {
     "access-control-allow-origin": origin,
     "access-control-allow-credentials": "true",
@@ -61,6 +66,12 @@ export function createHandler(
     }
 
     if (url.pathname === "/health") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed", {
+          status: 405,
+          headers: { ...cors, allow: "GET, HEAD, OPTIONS", "cache-control": "no-store" },
+        });
+      }
       if (request.method === "HEAD") {
         return new Response(null, { status: 200, headers: cors });
       }
@@ -83,14 +94,44 @@ export function createHandler(
     // binding is session-scoped and only contains `worker/<uuid>/<run>`.
     let filePath: string | null = null;
     let workerOutput = false;
+    let outputLookupFailed = false;
     if (options.getOutputPath) {
       let outputValue: string | null;
       try {
         outputValue = await options.getOutputPath(parsed.sessionId);
       } catch {
-        return noStoreResponse(503, "Service unavailable", cors);
+        outputLookupFailed = true;
+        outputValue = null;
       }
-      if (validateWorkerOutputPath(parsed.sessionId, outputValue)) {
+      const validOutput = validateWorkerOutputPath(parsed.sessionId, outputValue);
+      if (validOutput) {
+        // Worker runs are immutable once published. Serve nested files only
+        // from the bound run, or from the run currently referenced by the
+        // atomic master during the brief master-swap/binding-CAS transition.
+        if (parsed.file.includes("/")) {
+          const requestedRun = workerRunFromFilePath(parsed.file);
+          if (requestedRun === null) {
+            return noStoreResponse(404, "Not found", cors);
+          }
+          if (requestedRun !== validOutput.run) {
+            const masterPath = resolveWorkerHlsFilePath(
+              options.hlsRoot,
+              parsed.sessionId,
+              "master.m3u8",
+            );
+            if (!masterPath) {
+              return noStoreResponse(404, "Not found", cors);
+            }
+            const masterFile = Bun.file(masterPath);
+            if (!(await masterFile.exists())) {
+              return noStoreResponse(404, "Not found", cors);
+            }
+            const masterText = await masterFile.text().catch(() => null);
+            if (!masterText || !extractMasterRuns(masterText).has(requestedRun)) {
+              return noStoreResponse(404, "Not found", cors);
+            }
+          }
+        }
         filePath = resolveWorkerHlsFilePath(options.hlsRoot, parsed.sessionId, parsed.file);
         if (!filePath) {
           return noStoreResponse(404, "Not found", cors);
@@ -101,12 +142,16 @@ export function createHandler(
 
     if (!workerOutput) {
       let mediaPath: string | null = null;
+      let mediaLookupFailed = false;
       try {
         mediaPath = validateMediaPath(await options.getMediaPath(parsed.sessionId));
       } catch {
-        return noStoreResponse(503, "Service unavailable", cors);
+        mediaLookupFailed = true;
       }
       if (!mediaPath) {
+        if (outputLookupFailed || mediaLookupFailed) {
+          return noStoreResponse(503, "Service unavailable", cors);
+        }
         return noStoreResponse(404, "Not found", cors);
       }
       // Phase 1 MediaMTX output is flat (`/<file>`); reject nested worker

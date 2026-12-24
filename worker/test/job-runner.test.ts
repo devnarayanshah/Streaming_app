@@ -208,7 +208,7 @@ describe("createJobProcessor", () => {
     expect(ended.api.calls).toHaveLength(0);
   });
 
-  test("leaves lease conflicts pending and acknowledges other acquire rejections", async () => {
+  test("acknowledges only terminal lease rejections and leaves others pending", async () => {
     for (const scenario of [
       {
         result: {
@@ -230,9 +230,37 @@ describe("createJobProcessor", () => {
         result: {
           kind: "rejected" as const,
           status: 409,
+          code: "session_not_active",
+        },
+        expected: { action: "ack" as const },
+      },
+      {
+        result: {
+          kind: "rejected" as const,
+          status: 409,
           code: "attempt_mismatch",
         },
         expected: { action: "ack" as const },
+      },
+      {
+        result: {
+          kind: "rejected" as const,
+          status: 403,
+          code: "forbidden",
+        },
+        expected: { action: "pending" as const, reason: "lease_rejected" },
+      },
+      {
+        result: {
+          kind: "rejected" as const,
+          status: 400,
+          code: "validation_error",
+        },
+        expected: { action: "pending" as const, reason: "lease_rejected" },
+      },
+      {
+        result: { kind: "rejected" as const, status: 404, code: null },
+        expected: { action: "pending" as const, reason: "lease_rejected" },
       },
     ]) {
       const { process, redis } = makeHarness({

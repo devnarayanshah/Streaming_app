@@ -117,9 +117,11 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    A session whose path never becomes ready within the 20s startup grace is
    finalized `errored`. If MediaMTX is unreachable, sessions wait for the next
    tick rather than flapping offline.
-5. The outbox dispatcher claims pending rows with `FOR UPDATE SKIP LOCKED` and
-   publishes each job to the Redis Stream `stream:jobs` (`jobId`, `topic`,
-   `payload`, `enqueuedAt`) with safe error codes recorded on failed attempts.
+5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
+   and publishes each job to the Redis Stream `stream:jobs` (`jobId`, `topic`,
+   `payload`, `enqueuedAt`) with safe error codes recorded on failed attempts,
+   exponential backoff for transient failures, and a `failed_at` dead-letter
+   marker for permanent/exhausted rows (excluded from future claims).
    The payload is `{"version":1,"sessionId","streamId","channelId","attempt",
    "ingestNode"}` and never contains the stream key. Delivery is at-least-once;
    the worker lease below makes duplicate delivery safe. The fake worker
@@ -134,7 +136,8 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    degraded session to `ending`, sets `ending_at`, and keeps the Redis mapping
    for the reconnect grace window. If the path returns in time it resumes
    `ending -> live` with the same session/attempt; otherwise it finalizes
-   `offline`, deletes the Redis mapping, and the origin returns `404` for that
+   `offline`, deletes the Redis mappings (retrying failed deletions on later
+   passes via `bindings_deleted_at`), and the origin returns `404` for that
    session. Reconnects after grace create a new session.
 
 **Worker lease contract (implemented in the API; real FFmpeg worker is Phase 2):**
@@ -153,8 +156,11 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 - `POST /internal/workers/release` with the same token deletes the lease;
   stale tokens return `409 lease_lost`.
 - All three routes require the `x-worker-secret` header matching
-  `WORKER_HOOK_SECRET` and reject public peer addresses. Errors and logs never
-  include the stream key or media path.
+  `WORKER_HOOK_SECRET` and reject public/malformed peer addresses (strict
+  IPv4/IPv6 parsing of private ranges). Errors and logs never
+  include the stream key or media path. The worker ACKs only terminal
+  session/attempt acquire rejections and leaves conflicts, credential errors,
+  and validation failures pending for retry.
 
 **Phase 2+ target (worker + reliable events):**
 
@@ -430,7 +436,8 @@ create table stream_sessions (
   viewer_peak   integer,
   started_at    timestamptz not null default now(),
   ending_at     timestamptz,            -- disconnect time; grace window origin
-  ended_at      timestamptz
+  ended_at      timestamptz,
+  bindings_deleted_at timestamptz       -- Redis media/output cleanup completed
 );
 
 create index stream_sessions_channel_started_idx
@@ -457,10 +464,14 @@ create table outbox (
   created_at    timestamptz not null default now(),
   published_at  timestamptz,
   attempts      integer not null default 0,
-  last_error    text
+  last_error    text,
+  next_attempt_at timestamptz not null default now(),
+  failed_at     timestamptz             -- dead-lettered after permanent/exhausted failure
 );
 
-create index outbox_unpublished_idx on outbox (created_at) where published_at is null;
+create index outbox_pending_idx
+  on outbox (next_attempt_at, created_at)
+  where published_at is null and failed_at is null;
 
 create table recordings (
   id           uuid primary key default gen_random_uuid(),
@@ -556,9 +567,17 @@ POST /internal/workers/release          // x-worker-secret + private peer
 
 Outbox jobs use topic `transcode.start` and the keyless JSON payload
 `{"version":1,"sessionId","streamId","channelId","attempt","ingestNode"}`;
-the dispatcher publishes them to Redis Stream `stream:jobs` and marks
-`published_at` (or records a safe `last_error` code and retries). Delivery is
-at-least-once and worker leases deduplicate by session/attempt.
+the dispatcher claims due pending rows (`published_at`/`failed_at` null and
+`next_attempt_at <= now()`), publishes them to Redis Stream `stream:jobs`, and
+marks `published_at` (or records a safe `last_error` code and schedules a retry
+with exponential backoff: `1s` base, `60s` cap, `OUTBOX_MAX_ATTEMPTS=10`).
+Permanent `invalid_payload` failures and exhausted rows set `failed_at` and are
+excluded from future claims so they cannot block later jobs; lag and
+dead-letter counts should be alerted. Delivery is at-least-once and worker
+leases deduplicate by session/attempt. Finalized sessions whose Redis
+media/output binding deletion failed remain eligible for retry via
+`bindings_deleted_at`, independent of active sessions or MediaMTX
+availability.
 
 MediaMTX's built-in hooks do not carry an event ID, so the event shipper adds
 `eventId`, timestamp, and HMAC signature. Auth hook and hook endpoints live on
@@ -607,13 +626,18 @@ new publishes with a clear error rather than degrading everyone.
 - **Idempotency:** every webhook, job, and state transition has an ID and is
   safe to retry; use compare-and-set transitions, not read-modify-write.
 - **Outbox:** side effects from DB changes go through the `outbox` table and a
-  dispatcher with retries; never assume "commit then publish" succeeded.
-  Claim rows atomically (e.g. `FOR UPDATE SKIP LOCKED`) and keep jobs
-  idempotent by session/attempt. Outbox lag is a metric and an alert.
+  dispatcher with retries and dead-lettering; never assume "commit then publish"
+  succeeded. Claim due rows atomically (`FOR UPDATE SKIP LOCKED`), schedule
+  transient retries via `next_attempt_at`, and stop claiming permanently failed
+  or exhausted rows so they cannot cause head-of-line blocking. Keep jobs
+  idempotent by session/attempt. Outbox lag and dead-letter counts are metrics
+  and alerts.
 - **Leases/fencing:** a worker owns a session only while its lease key is valid
   and renewed by heartbeat. Before spawning/restarting FFmpeg it verifies the
-  fencing token so a stale worker cannot write to a new attempt. Reconciler
-  reclaims expired leases.
+  fencing token so a stale worker cannot write to a new attempt. On lease
+  acquire rejection, only terminal session/attempt errors ACK the stream entry;
+  conflicts, bad credentials, and validation failures stay pending for retry.
+  Reconciler reclaims expired leases and retries binding cleanup until complete.
 - **FFmpeg attempt recovery:** supervisor restarts into a new attempt directory
   with backoff and max retries; worker updates the master atomically and
   records the attempt. Repeated failures mark the session `degraded`/`errored`

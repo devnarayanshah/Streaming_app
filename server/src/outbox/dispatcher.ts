@@ -7,6 +7,11 @@ import {
 } from "./schemas";
 
 export const OUTBOX_BATCH_SIZE = 20;
+export const OUTBOX_MAX_ATTEMPTS = 10;
+export const OUTBOX_RETRY_BASE_MS = 1000;
+export const OUTBOX_RETRY_MAX_MS = 60_000;
+
+const PERMANENT_OUTBOX_ERRORS = new Set(["invalid_payload"]);
 
 export type OutboxRow = {
   id: number;
@@ -16,10 +21,17 @@ export type OutboxRow = {
   createdAt: Date;
 };
 
+export type OutboxFailureUpdate = {
+  error: string;
+  now: Date;
+  retryAt: Date | null;
+  deadLetter: boolean;
+};
+
 export type OutboxTransaction = {
-  lockPending(limit: number): Promise<OutboxRow[]>;
+  lockPending(limit: number, now: Date): Promise<OutboxRow[]>;
   markPublished(id: number, now: Date): Promise<void>;
-  markFailed(id: number, error: string): Promise<void>;
+  markFailed(id: number, failure: OutboxFailureUpdate): Promise<void>;
 };
 
 export interface OutboxStore {
@@ -40,7 +52,18 @@ export interface JobPublisher {
 export type DispatchSummary = {
   published: number;
   failed: number;
+  deadLettered: number;
 };
+
+export function computeOutboxRetryDelayMs(
+  attempt: number,
+  baseMs = OUTBOX_RETRY_BASE_MS,
+  maxMs = OUTBOX_RETRY_MAX_MS,
+): number {
+  if (!Number.isFinite(attempt) || attempt < 1) return 0;
+  const exponent = Math.min(Math.floor(attempt) - 1, 30);
+  return Math.min(maxMs, baseMs * 2 ** exponent);
+}
 
 export type DispatchDeps = {
   store: OutboxStore;
@@ -81,10 +104,11 @@ export async function dispatchOutboxBatch({
   now = () => new Date(),
   log = () => {},
 }: DispatchDeps): Promise<DispatchSummary> {
-  const summary: DispatchSummary = { published: 0, failed: 0 };
+  const summary: DispatchSummary = { published: 0, failed: 0, deadLettered: 0 };
+  const pendingNow = now();
 
   await store.withTransaction(async (tx) => {
-    const rows = await tx.lockPending(limit);
+    const rows = await tx.lockPending(limit, pendingNow);
     for (const row of rows) {
       try {
         const topic = outboxTopicSchema.parse(row.topic);
@@ -99,9 +123,31 @@ export async function dispatchOutboxBatch({
         summary.published += 1;
       } catch (error) {
         const errorCode = safeErrorCode(error);
-        await tx.markFailed(row.id, errorCode);
+        const failureNow = now();
+        const attemptNumber = row.attempts + 1;
+        const permanent = PERMANENT_OUTBOX_ERRORS.has(errorCode);
+        const deadLetter =
+          permanent || attemptNumber >= OUTBOX_MAX_ATTEMPTS;
+        const retryAt = deadLetter
+          ? null
+          : new Date(
+              failureNow.getTime() + computeOutboxRetryDelayMs(attemptNumber),
+            );
+        await tx.markFailed(row.id, {
+          error: errorCode,
+          now: failureNow,
+          retryAt,
+          deadLetter,
+        });
         summary.failed += 1;
-        log("outbox publish failed", { id: row.id, topic: row.topic, error: errorCode });
+        if (deadLetter) summary.deadLettered += 1;
+        log("outbox publish failed", {
+          id: row.id,
+          topic: row.topic,
+          error: errorCode,
+          attempts: attemptNumber,
+          deadLetter,
+        });
       }
     }
   });

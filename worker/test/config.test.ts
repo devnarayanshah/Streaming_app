@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { loadWorkerConfig } from "../src/config";
+import { defaultWorkerId, loadWorkerConfig } from "../src/config";
 
 const secret = "0123456789abcdef0123456789abcdef";
 
@@ -58,6 +58,14 @@ describe("loadWorkerConfig", () => {
     expect(config.encoderRestartBackoffMs).toBe(250);
     expect(config.encoderRestartMaxBackoffMs).toBe(5000);
     expect(config.healthyRunMs).toBe(120_000);
+  });
+
+  test("sanitizes and clamps the default worker id to the API limit", () => {
+    expect(defaultWorkerId("host", 42)).toBe("worker-host-42");
+    const weird = defaultWorkerId(`bad host/${"x".repeat(300)}`, 12345);
+    expect(weird.length).toBeLessThanOrEqual(128);
+    expect(weird).toMatch(/^[A-Za-z0-9._:-]+$/);
+    expect(weird.endsWith("-12345")).toBe(true);
   });
 
   test("treats empty optional strings as unset", () => {

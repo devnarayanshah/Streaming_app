@@ -24,6 +24,7 @@ const session: typeof streamSessions.$inferSelect = {
   startedAt: new Date("2026-01-01T00:01:00.000Z"),
   endingAt: null,
   endedAt: null,
+  bindingsDeletedAt: null,
 };
 
 describe("toPublicStreamStatus", () => {

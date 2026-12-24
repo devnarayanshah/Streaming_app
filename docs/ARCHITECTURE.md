@@ -142,12 +142,20 @@ worker ladder; never run both HLS outputs on one path.
    `ending -> live` if the path returns, and finalizes `offline` (or `errored`
    if the path never became ready within the startup grace window) after the
    grace expires. If MediaMTX is temporarily unreachable the reconciler leaves
-   sessions alone and tries again next tick.
-5. The outbox dispatcher claims unpublished rows with `FOR UPDATE SKIP LOCKED`
+   active sessions alone and tries again next tick. Finalized sessions whose
+   Redis media/output binding deletion failed are retried on later passes
+   (marked with `bindings_deleted_at` only after both deletions succeed), even
+   when there are no active sessions or MediaMTX is unavailable.
+5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
    and publishes each job to the Redis Stream `stream:jobs` with a payload
-   that includes IDs/attempt/ingest node but never the stream key. Worker
-   hooks (`/internal/workers/lease|heartbeat|release`, shared secret +
-   private peer) guard per-session Redis leases and fencing tokens; a worker
+   that includes IDs/attempt/ingest node but never the stream key. Transient
+   publish failures retry with exponential backoff (`1s` base, `60s` cap, `10`
+   attempts) via `next_attempt_at`; permanent `invalid_payload` failures and
+   exhausted rows are dead-lettered via `failed_at` and skipped so they cannot
+   block later jobs. Worker hooks
+   (`/internal/workers/lease|heartbeat|release`, shared secret +
+   private peer with strict IPv4/IPv6 parsing) guard per-session Redis leases
+   and fencing tokens; a worker
    resolves the internal path from `hls:session:<sessionId>` and a fake worker
    exercises the full job/lease/ACK loop.
 6. The origin service (`origin/`) serves `/hls/<sessionId>/<file>` by reading
@@ -155,7 +163,12 @@ worker ladder; never run both HLS outputs on one path.
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8`; it never contains the stream
    key. The origin validates the session UUID and file name, supports GET,
    HEAD, OPTIONS, CORS allowlist, and single byte ranges, and sets no-store
-   headers on playlists/errors and short caching on segments. It caches the
+   headers on playlists/errors and short caching on segments. It always sends
+   `Vary: Origin` because CORS headers depend on Origin; worker paths are
+   served only for the validated output binding's run (or the run referenced by
+   current `master.m3u8` during a swap), and output lookup failures fall back
+   to the Phase 1 media binding instead of returning 503 prematurely. It
+   caches the
    last valid mapping for a bounded stale window so a brief Redis blip does
    not interrupt active playback, while still re-checking Redis on every
    request when healthy.

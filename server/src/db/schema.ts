@@ -101,6 +101,10 @@ export const streamSessions = pgTable(
     // session open until endingAt + reconnect grace expires. Cleared on resume.
     endingAt: timestamp("ending_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
+    // Set by the reconciler after the Redis session/media/output bindings for
+    // a finalized session have been deleted. Left null so a transient Redis
+    // failure is retried on a later reconcile pass.
+    bindingsDeletedAt: timestamp("bindings_deleted_at", { withTimezone: true, mode: "date" }),
   },
   (table) => [
     index("stream_sessions_channel_started_idx").on(table.channelId, table.startedAt),
@@ -137,8 +141,16 @@ export const outbox = pgTable(
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     attempts: integer("attempts").notNull().default(0),
     lastError: text("last_error"),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" })
+      .defaultNow()
+      .notNull(),
+    failedAt: timestamp("failed_at", { withTimezone: true, mode: "date" }),
   },
-  (table) => [index("outbox_unpublished_idx").on(table.createdAt).where(sql`published_at is null`)],
+  (table) => [
+    index("outbox_pending_idx")
+      .on(table.nextAttemptAt, table.createdAt)
+      .where(sql`published_at is null and failed_at is null`),
+  ],
 );
 
 export const recordings = pgTable(

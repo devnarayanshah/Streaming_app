@@ -1,0 +1,187 @@
+import { eq } from "drizzle-orm";
+import type { Config } from "../config/env";
+import type { Db } from "../db/client";
+import { streamSessions, type StreamSessionStatus } from "../db/schema";
+import type { WorkerLeaseStore } from "./lease";
+import type { AcquireLeaseBody, LeaseTokenBody } from "./schemas";
+
+export type WorkerSession = {
+  id: string;
+  status: StreamSessionStatus;
+  attempt: number;
+};
+
+export type WorkerLeaseDeps = {
+  findSession: (sessionId: string) => Promise<WorkerSession | null>;
+  leaseStore: WorkerLeaseStore;
+  leaseTtlMs: number;
+  activeStatuses?: StreamSessionStatus[];
+};
+
+export type WorkerLease = {
+  sessionId: string;
+  attempt: number;
+  workerId: string;
+  fence: number;
+  ttlMs: number;
+};
+
+export type WorkerLeaseErrorCode =
+  | "session_not_found"
+  | "session_not_active"
+  | "attempt_mismatch"
+  | "lease_conflict"
+  | "lease_lost";
+
+export type WorkerLeaseError = {
+  ok: false;
+  status: 404 | 409;
+  code: WorkerLeaseErrorCode;
+  message: string;
+};
+
+export type WorkerLeaseResult =
+  | { ok: true; lease: WorkerLease }
+  | WorkerLeaseError;
+
+export type WorkerReleaseResult = { ok: true } | WorkerLeaseError;
+
+export interface WorkerLeaseService {
+  acquire(input: AcquireLeaseBody): Promise<WorkerLeaseResult>;
+  renew(input: LeaseTokenBody): Promise<WorkerLeaseResult>;
+  release(input: LeaseTokenBody): Promise<WorkerReleaseResult>;
+}
+
+const ACTIVE_LEASE_STATUSES: StreamSessionStatus[] = [
+  "ingesting",
+  "transcoding",
+  "live",
+  "degraded",
+  "ending",
+];
+
+function leaseError(
+  status: 404 | 409,
+  code: WorkerLeaseErrorCode,
+  message: string,
+): WorkerLeaseError {
+  return { ok: false, status, code, message };
+}
+
+export function createWorkerLeaseService(deps: WorkerLeaseDeps): WorkerLeaseService {
+  return {
+    async acquire(input) {
+      const activeStatuses = deps.activeStatuses ?? ACTIVE_LEASE_STATUSES;
+      const session = await deps.findSession(input.sessionId);
+      if (!session) {
+        return leaseError(404, "session_not_found", "Session not found");
+      }
+      if (!activeStatuses.includes(session.status)) {
+        return leaseError(409, "session_not_active", "Session is not active");
+      }
+      if (session.attempt !== input.attempt) {
+        return leaseError(409, "attempt_mismatch", "Job attempt does not match session");
+      }
+
+      const acquired = await deps.leaseStore.acquire({
+        sessionId: input.sessionId,
+        attempt: input.attempt,
+        workerId: input.workerId,
+        ttlMs: deps.leaseTtlMs,
+      });
+      if (!acquired.ok) {
+        return leaseError(409, "lease_conflict", "Session is leased by another worker");
+      }
+
+      return {
+        ok: true,
+        lease: {
+          sessionId: input.sessionId,
+          attempt: input.attempt,
+          workerId: input.workerId,
+          fence: acquired.fence,
+          ttlMs: deps.leaseTtlMs,
+        },
+      };
+    },
+
+    async renew(input) {
+      const activeStatuses = deps.activeStatuses ?? ACTIVE_LEASE_STATUSES;
+      // Heartbeats double as the worker's stop signal: once the session is
+      // finalized, stop encoding promptly. DB/Redis failures throw and the
+      // route reports 503, which workers treat as transient rather than as a
+      // lease loss.
+      const session = await deps.findSession(input.sessionId);
+      if (!session) {
+        return leaseError(404, "session_not_found", "Session not found");
+      }
+      if (!activeStatuses.includes(session.status)) {
+        return leaseError(409, "session_not_active", "Session is not active");
+      }
+      if (session.attempt !== input.attempt) {
+        return leaseError(409, "attempt_mismatch", "Job attempt does not match session");
+      }
+
+      const renewed = await deps.leaseStore.renew({
+        sessionId: input.sessionId,
+        attempt: input.attempt,
+        workerId: input.workerId,
+        fence: input.fence,
+        ttlMs: deps.leaseTtlMs,
+      });
+      if (!renewed.ok) {
+        return leaseError(409, "lease_lost", "Worker lease is no longer held");
+      }
+      return {
+        ok: true,
+        lease: {
+          sessionId: input.sessionId,
+          attempt: input.attempt,
+          workerId: input.workerId,
+          fence: input.fence,
+          ttlMs: deps.leaseTtlMs,
+        },
+      };
+    },
+
+    async release(input) {
+      const released = await deps.leaseStore.release({
+        sessionId: input.sessionId,
+        attempt: input.attempt,
+        workerId: input.workerId,
+        fence: input.fence,
+      });
+      if (!released.ok) {
+        return leaseError(409, "lease_lost", "Worker lease is no longer held");
+      }
+      return { ok: true };
+    },
+  };
+}
+
+export function createWorkerLeaseDeps({
+  db,
+  config,
+  leaseStore,
+}: {
+  db: Db;
+  config: Pick<Config, "workerLeaseTtlMs">;
+  leaseStore: WorkerLeaseStore;
+}): WorkerLeaseDeps {
+  return {
+    async findSession(sessionId) {
+      const [session] = await db
+        .select({
+          id: streamSessions.id,
+          status: streamSessions.status,
+          attempt: streamSessions.attempt,
+        })
+        .from(streamSessions)
+        .where(eq(streamSessions.id, sessionId))
+        .limit(1);
+      return session ?? null;
+    },
+    leaseStore,
+    leaseTtlMs: config.workerLeaseTtlMs,
+  };
+}

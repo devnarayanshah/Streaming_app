@@ -2,16 +2,26 @@
   "name": "app",
   "version": "1.0.50",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "bun test",
     "dev": "bun run --watch src/index.ts",
     "start": "bun run src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "bun run src/scripts/migrate.ts",
+    "db:seed": "bun run src/scripts/seed.ts",
+    "worker:fake": "bun run src/scripts/fake-worker.ts"
   },
   "dependencies": {
-    "elysia": "latest"
+    "@elysiajs/cors": "^1.4.3",
+    "drizzle-orm": "^0.45.4",
+    "elysia": "latest",
+    "ioredis": "^6.2.0",
+    "postgres": "^4.3.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "bun-types": "latest",
+    "drizzle-kit": "^0.31.11",
     "typescript": "^5"
   },
   "module": "src/index.js"

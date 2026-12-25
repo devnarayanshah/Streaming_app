@@ -12,16 +12,37 @@ describe("parseMediaPathsResponse", () => {
       ],
     });
     expect(paths).toEqual([
-      { name: "live/a", ready: true },
-      { name: "live/b", ready: true },
-      { name: "live/c", ready: true },
-      { name: "live/d", ready: false },
+      { name: "live/a", ready: true, inboundBytes: null },
+      { name: "live/b", ready: true, inboundBytes: null },
+      { name: "live/c", ready: true, inboundBytes: null },
+      { name: "live/d", ready: false, inboundBytes: null },
+    ]);
+  });
+
+  test("reads inbound byte counters with the deprecated fallback", () => {
+    const paths = parseMediaPathsResponse({
+      items: [
+        { name: "live/a", available: true, inboundBytes: 1234, bytesReceived: 1 },
+        { name: "live/b", available: true, bytesReceived: 99 },
+        { name: "live/c", available: true, inboundBytes: 0 },
+      ],
+    });
+    expect(paths).toEqual([
+      { name: "live/a", ready: true, inboundBytes: 1234 },
+      { name: "live/b", ready: true, inboundBytes: 99 },
+      { name: "live/c", ready: true, inboundBytes: 0 },
     ]);
   });
 
   test("rejects malformed responses", () => {
     expect(() => parseMediaPathsResponse({ items: [{ name: 42 }] })).toThrow();
     expect(() => parseMediaPathsResponse({ nope: [] })).toThrow();
+    expect(() =>
+      parseMediaPathsResponse({ items: [{ name: "live/a", inboundBytes: -1 }] }),
+    ).toThrow();
+    expect(() =>
+      parseMediaPathsResponse({ items: [{ name: "live/a", inboundBytes: 1.5 }] }),
+    ).toThrow();
   });
 });
 
@@ -32,16 +53,19 @@ describe("createMediaApi", () => {
     const api = createMediaApi("http://media:9997", (async (input: string | URL | Request, init?: RequestInit) => {
       requestedUrl = String(input);
       requestedSignal = init?.signal;
-      return new Response(JSON.stringify({ items: [{ name: "live/a", ready: true }] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ items: [{ name: "live/a", ready: true, inboundBytes: 42 }] }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
     }) as unknown as typeof fetch);
 
     const paths = await api.listPaths();
     expect(requestedUrl).toBe("http://media:9997/v3/paths/list?itemsPerPage=1000");
     expect(requestedSignal).toBeInstanceOf(AbortSignal);
-    expect(paths).toEqual([{ name: "live/a", ready: true }]);
+    expect(paths).toEqual([{ name: "live/a", ready: true, inboundBytes: 42 }]);
   });
 
   test("throws when MediaMTX returns an error", async () => {

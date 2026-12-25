@@ -155,13 +155,22 @@ worker ladder; never run both HLS outputs on one path.
    ending`. `last_event_at` rejects stale/out-of-order events, and `ready`
    inside the reconnect grace resumes `ending -> live` without another job.
    The per-node reconciler remains as a safety net for missed hooks, startup
-   grace expiry, and finalization/binding cleanup: under a Redis
-   compare-and-expire lease it polls MediaMTX `/v3/paths/list`, and if
-   MediaMTX is temporarily unreachable it leaves active sessions alone and
-   tries again next tick. Finalized sessions whose Redis media/output binding
-   deletion failed are retried on later passes (marked with
-   `bindings_deleted_at` only after both deletions succeed), even when there
-   are no active sessions or MediaMTX is unavailable.
+   grace expiry, idle-publisher timeout, and finalization/binding cleanup:
+   under a Redis compare-and-expire lease it polls MediaMTX `/v3/paths/list`,
+   and if MediaMTX is temporarily unreachable it leaves active sessions alone
+   and tries again next tick. For ready `live`/`degraded` sessions it reads
+   path `inboundBytes` (falling back to deprecated `bytesReceived`) and updates
+   `ingest:progress:<sessionId>`; if the byte count is unchanged for
+   `INGEST_IDLE_TIMEOUT_MS`, it kicks matching RTMP/SRT publishers and only
+   then finalizes the session `errored` with `ingest_idle` (a kick exception
+   or non-zero failure count leaves the session active for retry next tick).
+   Missing byte counts or progress-store read errors are logged with bounded
+   metadata and never trigger idle finalization. Finalized sessions whose
+   Redis media/output binding deletion failed are retried on later passes
+   (marked with `bindings_deleted_at` only after both deletions succeed), even
+   when there are no active sessions or MediaMTX is unavailable; progress
+   state is cleared during cleanup, and a clear failure is logged without
+   blocking the cleanup marker.
 5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
    and publishes each job to the Redis Stream `stream:jobs` with a payload
    that includes IDs/attempt/ingest node but never the stream key. Transient
@@ -272,6 +281,7 @@ segments or manifests in the database.
 Redis keys (examples, namespaced):
 
 - `hls:session:{session_id}` — maps a public session to MediaMTX's internal `live/<key>` path (TTL; deleted when the session ends)
+- `ingest:progress:{session_id}` — hash `{ bytes, advancedAt }` tracking MediaMTX path inbound bytes and last progress time (24h TTL refreshed per observation) for reconciler idle-publisher detection; any byte change, including reset to 0, updates `advancedAt`; cleared best-effort with session bindings
 - `reconciler:stream-sessions:{media_node_id}` — compare-and-expire lease so one API replica per media node reconciles at a time
 - `live:session:{id}` — live state cache with TTL (later)
 - `stream:jobs` — Redis Stream of transcode command jobs (`transcode.start`, group `workers`); at-least-once delivery with ACK
@@ -346,6 +356,19 @@ Rules:
   control API and deletes the session media/output bindings. Publish auth
   takes the same channel lock for its active-key recheck and verifies session
   activity again after writing the Redis binding.
+- Idle-publisher detection: for ready `live|degraded` sessions with a known
+  MediaMTX `inboundBytes`/`bytesReceived`, the reconciler atomically updates
+  `ingest:progress:<session_id>` (hash `bytes`/`advancedAt`, 24h refreshed TTL).
+  Any counter change, including a reset to 0, refreshes `advancedAt`. Once the
+  counter has been unchanged for `INGEST_IDLE_TIMEOUT_MS` (default `30000`,
+  server-only, range `1000..3600000`), the reconciler kicks matching RTMP/SRT
+  publishers first and finalizes the session `errored` with `ingest_idle` only
+  when the kick succeeds (including zero matches). A kick exception or
+  `failed > 0` leaves the session active and retries next tick. Missing byte
+  counts and progress-store read errors never guess idle; failures log only
+  bounded metadata (session ID, error name, or counts), never path or key.
+  Binding cleanup clears the progress key; clear failures are logged without
+  blocking `bindings_deleted_at`.
 - Graceful shutdown is idempotent and bounded: API/origin stop accepting new
   connections and drain in-flight requests before closing dependencies; the
   worker stops claiming, aborts the active job as pending for reclaim, stops
@@ -463,7 +486,11 @@ should become an integration test or a runbook item as the feature lands.
   align; document startup wait for first keyframe.
 - Bitrate spikes/network loss: SRT with latency buffer, monitor dropped frames,
   reject or degrade cleanly.
-- Idle publisher (connected, no data): heartbeat/stale timeout ends the session.
+- Idle publisher (connected, no data): the reconciler tracks MediaMTX
+  `inboundBytes` per session in Redis and ends a ready `live|degraded` session
+  as `errored`/`ingest_idle` after `INGEST_IDLE_TIMEOUT_MS` without a byte
+  change, kicking matching RTMP/SRT publishers first and retrying on kick
+  failure; missing counters or progress-read errors do not guess idle.
 - Worker `action=read` auth allowed only on private network/internal credential.
 - Server restart must not invalidate stream keys (no in-memory keys in prod).
 - Phase 1 MediaMTX built-in HLS must not expose the ingest path containing the
@@ -639,10 +666,11 @@ Minimum instrumentation:
 Implemented: MediaMTX 1.23.0 (RTMP/SRT + built-in fMP4 HLS passthrough) in
 Compose with a custom hook image, persisted bootstrap channel/key,
 stream/playback API, auth hook, signed lifecycle hooks with webhook dedupe,
-per-node path reconciler with reconnect grace, outbox dispatcher to Redis
-Streams, worker lease/fencing contract with a fake worker, and the
-session-scoped origin. Remaining: the watch page with hls.js and an OBS
-acceptance pass. The reconciler remains the safety net for missed hooks.
+per-node path reconciler with reconnect grace and idle-publisher timeout,
+outbox dispatcher to Redis Streams, worker lease/fencing contract with a fake
+worker, and the session-scoped origin. Remaining: the watch page with hls.js
+and an OBS acceptance pass. The reconciler remains the safety net for missed
+hooks.
 Success: OBS publishes, viewers watch source quality without the stream key
 reaching them, keys survive API restart, and disconnect/reconnect updates
 status while reusing the session inside grace.

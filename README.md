@@ -199,6 +199,7 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `PROD_PUBLIC_HLS_BASE_URL` | no | `http://localhost:8081/hls` | Public prod HLS base |
 | `RECONCILER_INTERVAL_MS` | no | `2000` | Reconciler poll interval for both profiles |
 | `RECONNECT_GRACE_MS` | no | `15000` | Time a live session waits in `ending` for an encoder reconnect before finalizing |
+| `INGEST_IDLE_TIMEOUT_MS` | no | `30000` | Time a ready `live`/`degraded` session may go without a change in MediaMTX inbound bytes before the reconciler kicks the publisher and finalizes `ingest_idle` |
 | `OUTBOX_POLL_INTERVAL_MS` | no | `1000` | Outbox dispatcher poll interval |
 | `WORKER_LEASE_TTL_MS` | no | `15000` | Redis worker lease TTL refreshed by heartbeats |
 | `WORKER_LEASE_GRACE_MS` | no | `30000` | Extra time the reconciler waits after a worker lease disappears before marking a live session `degraded` |
@@ -220,8 +221,8 @@ Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
 `PORT`, `HOST`, `MEDIA_API_URL` (`http://media-dev:9997` or
 `http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`),
 `MEDIA_EVENT_SECRET`, `MEDIA_EVENT_REPLAY_WINDOW_MS`, `RUN_RECONCILER=true`,
-`RUN_OUTBOX_DISPATCHER=true`, `WORKER_LEASE_TTL_MS`, and
-`WORKER_LEASE_GRACE_MS`. The media services receive
+`RUN_OUTBOX_DISPATCHER=true`, `INGEST_IDLE_TIMEOUT_MS`, `WORKER_LEASE_TTL_MS`,
+and `WORKER_LEASE_GRACE_MS`. The media services receive
 `MEDIA_EVENT_URL` (`http://backend-dev:8000/internal/hooks/ingest` or the prod
 equivalent) and `MEDIA_EVENT_SECRET`. The origin receives
 `REDIS_URL`, `HLS_ROOT=/hls`, and
@@ -481,6 +482,21 @@ If a publisher reconnects while the channel's previous session is `ending`
 within `RECONNECT_GRACE_MS`, the API resumes that session instead of returning
 409; a fresh session is created only after the grace window expires.
 
+The reconciler also tracks MediaMTX path `inboundBytes` (falling back to the
+deprecated `bytesReceived`) for ready `live` and `degraded` sessions. It stores
+`{bytes, advancedAt}` in Redis `ingest:progress:<sessionId>` with a 24h TTL
+refreshed on each observation through an atomic Lua script; any byte-counter
+change, including a reset to 0, updates `advancedAt`. If a known counter has
+not changed for `INGEST_IDLE_TIMEOUT_MS`, the reconciler first kicks matching
+MediaMTX RTMP/SRT publishers and only then finalizes the session `errored` with
+`ingest_idle`. A kick exception or non-zero kick failure count keeps the
+session active so the kick is retried on the next tick; missing byte counts or
+progress-store read errors
+never guess idle and are logged with bounded metadata only (session ID plus
+error name/counts, never the media path or key). Binding cleanup removes the
+progress key best-effort; a clear failure is logged without blocking
+`bindings_deleted_at`.
+
 When a signed lifecycle event moves a session `ingesting -> live` (the
 per-node reconciler remains the fallback for missed hooks), it inserts a
 `transcode.start` outbox row in the same Postgres transaction; the event ID is
@@ -598,6 +614,8 @@ docker compose --profile dev exec redis \
 
 Live Redis state: `hls:session:<sessionId>` (internal ingest path, TTL),
 `hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL),
+`ingest:progress:<sessionId>` (MediaMTX inbound byte counter and last
+advancement timestamp for idle-publisher detection, 24h refreshed TTL),
 `reconciler:stream-sessions:<mediaNodeId>` (reconciler lock), `stream:jobs`
 (transcode command stream consumed by group `workers`),
 `worker:lease:<sessionId>` / `worker:fence:<sessionId>` (worker ownership TTL

@@ -431,7 +431,9 @@ cap, `OUTBOX_MAX_ATTEMPTS=10`) via `next_attempt_at`; permanent
 `failed_at` and excluded from pending selection so a bad row cannot block
 later jobs. Reconciler binding cleanup (media + output) is deferred-retried
 with `bindings_deleted_at`, including when there are no active sessions or
-MediaMTX is down, and marked cleaned only after both deletions succeed.
+MediaMTX is down, and marked cleaned only after both deletions succeed;
+progress state is cleared too, and clear failures are logged without blocking
+the marker.
 The fake worker consumes group `workers`, acquires `/internal/workers/lease`,
 heartbeats every `WORKER_LEASE_TTL_MS / 3` (capped at 2s), resolves the
 session's internal binding from `hls:session:<sessionId>` without logging it,
@@ -449,6 +451,21 @@ for `WORKER_LEASE_TTL_MS + WORKER_LEASE_GRACE_MS` becomes `degraded` with
 start. Lease inspection is non-mutating and ignores leases for stale attempts;
 `degraded`, `ending`, `ingesting`, and `transcoding` sessions are not
 lease-checked.
+
+The same reconciler enforces the idle-publisher timeout with
+`INGEST_IDLE_TIMEOUT_MS` (default `30000`, server-only, range
+`1000..3600000`). For ready `live`/`degraded` sessions it reads MediaMTX path
+`inboundBytes` (falling back to deprecated `bytesReceived`) and atomically
+updates `ingest:progress:<sessionId>` in Redis (hash `bytes`/`advancedAt`, 24h
+TTL refreshed each observation). Any byte-counter change, including a reset to
+0, refreshes `advancedAt`. Once the counter has not changed for the timeout,
+the reconciler kicks matching RTMP/SRT publishers and finalizes the session
+`errored` with `ingest_idle` only if the kick succeeds (including zero
+matches). A kick exception or `failed > 0` leaves the session active and
+retries next tick. Missing byte counts or progress-store read errors are
+logged with bounded metadata only (session ID plus error name or counts, never
+the path/key) and never guess idle. Binding cleanup removes the progress key
+best-effort without blocking `bindings_deleted_at`.
 
 Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 `worker/` with `worker/.env.example` values exported):
@@ -524,7 +541,12 @@ Worker behavior in `worker/src/`:
       rejected with a clear error. Preflight rejects HDR/high-bit-depth and
       interlaced input, handles rotation, and FFmpeg normalizes frames to
       `yuv420p` at fixed output fps; real-source edge cases remain to test.
-- [ ] Stream idle with no frames hits the stale-session timeout.
+- [x] Idle publisher (connected, no new bytes) hits the stale-session timeout:
+      the reconciler tracks `inboundBytes` per session in Redis and after
+      `INGEST_IDLE_TIMEOUT_MS` without a byte-counter change kicks matching
+      RTMP/SRT publishers and finalizes `errored` (`ingest_idle`), retrying
+      when the kick fails and never guessing idle when counters are missing or
+      progress observation fails (server unit tests).
 - [ ] SRT loss/jitter behaves better than RTMP on a bad network.
 - [ ] Worker read from MediaMTX (`action=read`) is authorized internally; public
       reads are not.

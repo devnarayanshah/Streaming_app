@@ -25,6 +25,7 @@ describe("loadConfig", () => {
     expect(config.mediaNodeId).toBe("media-1");
     expect(config.reconcilerIntervalMs).toBe(2000);
     expect(config.reconnectGraceMs).toBe(15_000);
+    expect(config.ingestIdleTimeoutMs).toBe(30_000);
     expect(config.runReconciler).toBe(true);
     expect(config.outboxIntervalMs).toBe(1000);
     expect(config.runOutboxDispatcher).toBe(true);
@@ -78,6 +79,12 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, RECONNECT_GRACE_MS: "121000" })).toThrow(
       "RECONNECT_GRACE_MS",
     );
+    expect(() => loadConfig({ ...base, INGEST_IDLE_TIMEOUT_MS: "999" })).toThrow(
+      "INGEST_IDLE_TIMEOUT_MS",
+    );
+    expect(() => loadConfig({ ...base, INGEST_IDLE_TIMEOUT_MS: "3600001" })).toThrow(
+      "INGEST_IDLE_TIMEOUT_MS",
+    );
     expect(() => loadConfig({ ...base, RUN_RECONCILER: "maybe" })).toThrow("RUN_RECONCILER");
     expect(() => loadConfig({ ...base, OUTBOX_POLL_INTERVAL_MS: "50" })).toThrow(
       "OUTBOX_POLL_INTERVAL_MS",
@@ -107,6 +114,7 @@ describe("loadConfig", () => {
       PUBLIC_HLS_BASE_URL: "https://cdn.example/hls/",
       MEDIA_API_URL: "http://media:9997/",
       RECONNECT_GRACE_MS: "30000",
+      INGEST_IDLE_TIMEOUT_MS: "45000",
       RUN_RECONCILER: "false",
       OUTBOX_POLL_INTERVAL_MS: "2500",
       RUN_OUTBOX_DISPATCHER: "false",
@@ -118,6 +126,7 @@ describe("loadConfig", () => {
     expect(config.publicHlsBaseUrl).toBe("https://cdn.example/hls");
     expect(config.mediaApiUrl).toBe("http://media:9997");
     expect(config.reconnectGraceMs).toBe(30_000);
+    expect(config.ingestIdleTimeoutMs).toBe(45_000);
     expect(config.runReconciler).toBe(false);
     expect(config.outboxIntervalMs).toBe(2500);
     expect(config.runOutboxDispatcher).toBe(false);

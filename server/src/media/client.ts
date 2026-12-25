@@ -3,6 +3,7 @@ import { z } from "zod";
 export type MediaPathState = {
   name: string;
   ready: boolean;
+  inboundBytes: number | null;
 };
 
 export interface MediaApi {
@@ -25,6 +26,8 @@ const mediaPathSchema = z
     available: z.boolean().optional(),
     ready: z.boolean().optional(),
     online: z.boolean().optional(),
+    inboundBytes: z.number().int().nonnegative().nullish(),
+    bytesReceived: z.number().int().nonnegative().nullish(),
   })
   .loose();
 
@@ -39,6 +42,7 @@ export function parseMediaPathsResponse(value: unknown): MediaPathState[] {
   return parsed.items.map((item) => ({
     name: item.name,
     ready: item.available ?? item.ready ?? item.online ?? false,
+    inboundBytes: item.inboundBytes ?? item.bytesReceived ?? null,
   }));
 }
 

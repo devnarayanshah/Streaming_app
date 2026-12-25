@@ -21,6 +21,7 @@ export type Config = {
   mediaNodeId: string;
   reconcilerIntervalMs: number;
   reconnectGraceMs: number;
+  ingestIdleTimeoutMs: number;
   runReconciler: boolean;
   outboxIntervalMs: number;
   runOutboxDispatcher: boolean;
@@ -118,6 +119,10 @@ const envSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().min(0).max(120_000).default(15_000),
   ),
+  INGEST_IDLE_TIMEOUT_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1000).max(3_600_000).default(30_000),
+  ),
   RUN_RECONCILER: z.preprocess(
     emptyToUndefined,
     z.enum(["true", "false"]).default("true"),
@@ -170,6 +175,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     mediaNodeId: value.MEDIA_NODE_ID,
     reconcilerIntervalMs: value.RECONCILER_INTERVAL_MS,
     reconnectGraceMs: value.RECONNECT_GRACE_MS,
+    ingestIdleTimeoutMs: value.INGEST_IDLE_TIMEOUT_MS,
     runReconciler: value.RUN_RECONCILER === "true",
     outboxIntervalMs: value.OUTBOX_POLL_INTERVAL_MS,
     runOutboxDispatcher: value.RUN_OUTBOX_DISPATCHER === "true",

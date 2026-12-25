@@ -134,9 +134,13 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    and `ready` within the reconnect grace resumes `ending -> live` without
    enqueueing another job. Each API node still runs a reconciler scoped to its
    `MEDIA_NODE_ID` under a Redis compare-and-expire lease as a safety net for
-   missed hooks, startup-grace expiry, and finalization/binding cleanup. If
-   MediaMTX is unreachable, sessions wait for the next tick rather than
-   flapping offline.
+   missed hooks, startup-grace expiry, idle-publisher timeout, and
+   finalization/binding cleanup. If MediaMTX is unreachable, sessions wait for
+   the next tick rather than flapping offline. Ready `live|degraded` sessions
+   with a known `inboundBytes`/`bytesReceived` are tracked in
+   `ingest:progress:<sessionId>` and kicked/finalized as `errored`
+   (`ingest_idle`) after `INGEST_IDLE_TIMEOUT_MS` without byte progress; see
+   the idle-publisher contract below.
 5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
    and publishes each job to the Redis Stream `stream:jobs` (`jobId`, `topic`,
    `payload`, `enqueuedAt`) with safe error codes recorded on failed attempts,
@@ -158,9 +162,11 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    the Redis mapping for the reconnect grace window. If the path returns in
    time, a signed `ready` hook (or the reconciler fallback) resumes
    `ending -> live` with the same session/attempt. Otherwise the reconciler
-   finalizes `offline`, deletes the Redis mappings (retrying failed deletions
-   on later passes via `bindings_deleted_at`), and the origin returns `404` for
-   that session. Reconnects after grace create a new session.
+   finalizes `offline`, deletes the Redis media/output mappings and progress
+   state (retrying failed media/output deletions on later passes via
+   `bindings_deleted_at`; progress clear failures are logged without blocking
+   the marker), and the origin returns `404` for that session. Reconnects
+   after grace create a new session.
 
 **Worker lease contract (implemented in the API and consumed by `worker/`):**
 
@@ -206,6 +212,26 @@ source-quality passthrough. It validates the full lifecycle without a worker:
   media path still takes precedence and moves a live/degraded session to
   `ending`. Active leases and leases still inside the grace window leave the
   session unchanged.
+
+**Idle-publisher timeout contract (implemented in the reconciler):**
+
+- Redis key `ingest:progress:<sessionId>` is a hash with `bytes` and
+  `advancedAt` (24h TTL refreshed on every observation); a Lua script updates
+  it atomically. Any counter change, including a reset to 0, counts as
+  activity.
+- The reconciler observes only ready `live`/`degraded` sessions whose bound
+  MediaMTX path reports `inboundBytes` (fallback `bytesReceived`).
+- When the counter has been unchanged for `INGEST_IDLE_TIMEOUT_MS` (default
+  `30000`, server-only, range `1000..3600000`), the reconciler kicks matching
+  RTMP/SRT publishers via the MediaMTX control API and finalizes the session
+  `errored` with `ingest_idle` only after the kick succeeds (including zero
+  matches). A kick exception or `failed > 0` leaves the session active and
+  retries next tick.
+- Missing byte counts or progress-store failures never trigger idle
+  finalization. Logs include only the session ID and bounded metadata (error
+  name or match/failure counts), never path or key.
+- Binding cleanup clears the progress key; a clear failure is logged without
+  blocking `bindings_deleted_at`.
 
 **Phase 2 target (worker + reliable events):**
 
@@ -845,11 +871,11 @@ Implemented:
   `GET /api/streams/:id/playback`, MediaMTX auth hook with Redis session
   mapping, signed/idempotent `POST /internal/hooks/ingest` with
   `webhook_events` dedupe, sanitized payloads, `last_event_at` ordering, and
-  Redis binding ownership checks, per-node path reconciler with Redis lease
-  and reconnect grace (`ending_at`), transactional outbox dispatcher
-  (`transcode.start` -> `stream:jobs`), worker lease/fencing hooks + private
-  routes, fake worker consumer, CORS/body limits/security headers, `/health` +
-  `/ready`.
+  Redis binding ownership checks, per-node path reconciler with Redis lease,
+  reconnect grace (`ending_at`), and idle-publisher timeout, transactional
+  outbox dispatcher (`transcode.start` -> `stream:jobs`), worker lease/fencing
+  hooks + private routes, fake worker consumer, CORS/body limits/security
+  headers, `/health` + `/ready`.
 - `origin/`: Bun HLS origin serving `/hls/<sessionId>/<file>` from the shared
   volume via Redis lookup, CORS, HEAD, single byte ranges, cache headers, and a
   bounded mapping cache for short Redis outages.

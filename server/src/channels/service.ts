@@ -1,6 +1,7 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "../db/client";
-import { channels, streamKeys } from "../db/schema";
+import { channels, streamKeys, streamSessions } from "../db/schema";
+import { ACTIVE_SESSION_STATUSES } from "../streams/service";
 import { generateStreamKey, hashStreamKey } from "./keys";
 
 export const BOOTSTRAP_CHANNEL_SLUG = "default";
@@ -50,33 +51,79 @@ export type IssuedStreamKey = {
   channelId: string;
 };
 
-// Issues a new key and revokes the previous one in one transaction. Locking the
-// channel row serializes concurrent rotations for the same channel.
-export async function rotateStreamKey(db: Db, channelId: string): Promise<IssuedStreamKey | null> {
+export type StreamKeyAction = "rotate" | "revoke";
+
+export type StreamKeyChange = {
+  channelId: string;
+  action: StreamKeyAction;
+  issued: IssuedStreamKey | null;
+  revokedKeyCount: number;
+  endedSessionIds: string[];
+};
+
+// Revokes active keys, optionally issues a new one, and ends any active
+// session in one transaction. Locking the channel row serializes concurrent
+// changes with publish authentication, which takes the same lock before
+// checking that its key is still active.
+export async function changeStreamKey(
+  db: Db,
+  input: { channelId: string; action: StreamKeyAction; now?: Date },
+): Promise<StreamKeyChange | null> {
+  const now = input.now ?? new Date();
   return db.transaction(async (tx) => {
     const [channel] = await tx
       .select({ id: channels.id })
       .from(channels)
-      .where(eq(channels.id, channelId))
+      .where(eq(channels.id, input.channelId))
       .for("update");
 
     if (!channel) return null;
 
-    await tx
+    const revoked = await tx
       .update(streamKeys)
-      .set({ revokedAt: new Date() })
-      .where(and(eq(streamKeys.channelId, channelId), isNull(streamKeys.revokedAt)));
-
-    const streamKey = generateStreamKey();
-    const [issued] = await tx
-      .insert(streamKeys)
-      .values({ channelId, keyHash: hashStreamKey(streamKey) })
+      .set({ revokedAt: now })
+      .where(and(eq(streamKeys.channelId, input.channelId), isNull(streamKeys.revokedAt)))
       .returning({ id: streamKeys.id });
 
-    if (!issued) {
-      throw new Error("failed to issue stream key");
+    let issued: IssuedStreamKey | null = null;
+    if (input.action === "rotate") {
+      const streamKey = generateStreamKey();
+      const [row] = await tx
+        .insert(streamKeys)
+        .values({ channelId: input.channelId, keyHash: hashStreamKey(streamKey) })
+        .returning({ id: streamKeys.id });
+
+      if (!row) {
+        throw new Error("failed to issue stream key");
+      }
+
+      issued = { keyId: row.id, streamKey, channelId: input.channelId };
     }
 
-    return { keyId: issued.id, streamKey, channelId };
+    const ended = await tx
+      .update(streamSessions)
+      .set({
+        status: "offline",
+        endedAt: now,
+        error: "stream_key_revoked",
+        // Ensure the reconciler retries binding cleanup if the caller cannot
+        // delete Redis bindings immediately after this transaction commits.
+        bindingsDeletedAt: null,
+      })
+      .where(
+        and(
+          eq(streamSessions.channelId, input.channelId),
+          inArray(streamSessions.status, ACTIVE_SESSION_STATUSES),
+        ),
+      )
+      .returning({ id: streamSessions.id });
+
+    return {
+      channelId: input.channelId,
+      action: input.action,
+      issued,
+      revokedKeyCount: revoked.length,
+      endedSessionIds: ended.map((session) => session.id),
+    };
   });
 }

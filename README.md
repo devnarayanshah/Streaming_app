@@ -435,15 +435,28 @@ requires its Redis media binding to match the event path before changing
 lifecycle state.
 
 The stream API is keyed to the seeded bootstrap channel for now; there is no
-auth or channel/stream CRUD yet. Stream keys are created/rotated with the seed
-script (see below), which prints the raw key once and the RTMP/SRT URLs:
+auth or channel/stream CRUD yet. Stream keys are created, rotated, or revoked
+with the seed script (see below). Rotation prints the raw key once with the
+RTMP/SRT URLs; revocation prints neither:
 
 ```bash
 cd server && bun run db:seed -- --rotate
 # stream key (shown once): sk_live_...
 # RTMP: rtmp://localhost:1935/live/sk_live_...
 # SRT:  srt://localhost:8890?streamid=publish:live/sk_live_...
+cd server && bun run db:seed -- --revoke
+# revokes the active key; no new key is issued
 ```
+
+Rotation/revocation revokes the key and ends the channel's active session
+(`offline`, `error=stream_key_revoked`) in one Postgres transaction. The seed
+CLI then asks MediaMTX's control API (`MEDIA_API_URL`) to kick matching RTMP/SRT
+publishers and deletes the session's Redis media/output bindings. If MediaMTX
+or Redis is unreachable, the CLI prints a warning and exits non-zero; kick the
+publisher manually through MediaMTX if needed, and the reconciler retries
+binding cleanup via `bindings_deleted_at`. When MediaMTX runs in Compose, run
+the seed command inside `backend-dev`/`backend-prod` (or point both
+`REDIS_URL` and `MEDIA_API_URL` at the reachable services).
 
 Example request flow:
 
@@ -456,8 +469,14 @@ curl http://localhost:8000/api/streams/<STREAM_ID>/playback
 
 The server reads `PORT` (default `8000`), `HOST` (default `0.0.0.0`), and the
 env vars shown in `server/.env.example`. Publish validation enforces one active
-session per channel, rejects bad/revoked keys with 401, returns 409 for a
-duplicate publisher, and binds `hls:session:<sessionId>` in Redis with a TTL.
+session per channel, rejects bad/revoked keys (including a key revoked under
+the channel lock before session creation) with 401, returns 409 for a duplicate
+publisher, and binds `hls:session:<sessionId>` in Redis with a TTL. After
+binding it re-checks that the session is still active; if a concurrent
+revocation ended it, the binding is removed and the publish is rejected with
+401. Rotating or revoking a key while a publisher is live ends that session
+`offline` with `stream_key_revoked`, kicks its RTMP/SRT connection, and
+removes both Redis bindings.
 If a publisher reconnects while the channel's previous session is `ending`
 within `RECONNECT_GRACE_MS`, the API resumes that session instead of returning
 409; a fresh session is created only after the grace window expires.
@@ -542,8 +561,15 @@ cd server
 export DATABASE_URL=postgresql://elyia_user:<password>@localhost:5432/elyia
 bun run db:migrate
 bun run db:seed            # idempotent bootstrap channel + key
-bun run db:seed -- --rotate  # rotate key and print the new key once
+bun run db:seed -- --rotate  # rotate key, terminate publisher, print new key once
+bun run db:seed -- --revoke  # revoke active key and terminate publisher
 ```
+
+`db:seed --rotate/--revoke` uses `REDIS_URL` and `MEDIA_API_URL` to delete
+playback bindings and kick the publisher through MediaMTX's control API. Run it
+inside the backend container when those services are only on the Compose
+network; a failed kick or binding cleanup exits non-zero and leaves binding
+cleanup to the reconciler.
 
 Tables so far: `channels`, `stream_keys` (SHA-256 hashes, no raw keys),
 `streams`, `stream_sessions` (status, ingest/media node, error, timestamps,
@@ -801,7 +827,7 @@ cd worker && bun run typecheck && bun test
 - [x] Production profile with hardened standalone images
 - [x] Selectable dev/prod environments with separate ports and `make` shortcuts
 - [x] Postgres schema/migrations: channels, stream keys, streams, sessions
-- [x] Seeded/persisted bootstrap channel stream key + RTMP/SRT ingest URLs (SHA-256 at rest, rotate supported)
+- [x] Seeded/persisted bootstrap channel stream key + RTMP/SRT ingest URLs (SHA-256 at rest, rotate/revoke supported, active publisher terminated and bindings cleaned)
 - [x] `POST /api/streams`, `GET /api/streams/:id`, playback info, and MediaMTX auth hook
 - [x] Redis session mapping + per-node reconciler (`ingesting -> live -> offline|errored`) with compare-and-expire lease
 - [x] Signed lifecycle hooks (HMAC/timestamp, `webhook_events` dedupe, event shipper, custom media image; reconciler safety net)

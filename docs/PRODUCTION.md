@@ -81,9 +81,15 @@ Keep these separate so the contracts do not drift:
 A stream key belongs to a channel and is stable until rotated. Do not mint a
 new key on every `POST /api/streams`; show it once when created/rotated and
 store only its hash. Phase 1 has no auth, so `bun run db:seed` creates one
-bootstrap channel/key in Postgres and `--rotate` replaces the hash and prints
-the new key once. A revoke/rotation API that also kills active sessions is
-later work; in-memory keys that vanish on API restart are not used.
+bootstrap channel/key in Postgres, `--rotate` replaces the hash and prints the
+new key once, and `--revoke` revokes without issuing a replacement. Rotation
+and revocation lock the channel row, revoke active keys, end any active session
+as `offline` with `error=stream_key_revoked`, then terminate matching MediaMTX
+RTMP/SRT publishers and delete the session's Redis media/output bindings. The
+CLI warns and exits non-zero if the kick or cleanup fails; binding cleanup is
+retried by the reconciler via `bindings_deleted_at`, and an authenticated API
+for these actions is later work. In-memory keys that vanish on API restart are
+not used.
 
 ### Publish
 
@@ -101,12 +107,16 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    denied.
 3. The API hashes the key, looks up an active channel key, rejects a second
    active session for the channel (`409`), and creates a `stream_sessions` row
-   in `ingesting`. If the channel's active session is `ending` and still inside
-   `RECONNECT_GRACE_MS`, the API resumes that same session (refreshing
-   `ending_at`) instead of returning `409`. It stores
-   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL; if that write
-   fails a brand-new session is finalized `errored` and the publish gets `503`
-   (a resumed session is not aborted mid-reconnect).
+   in `ingesting`. Session creation passes the active key ID and re-checks
+   under the channel-row lock that the key is still active, so a concurrent
+   rotation/revocation cannot race a publish. If the channel's active session
+   is `ending` and still inside `RECONNECT_GRACE_MS`, the API resumes that same
+   session (refreshing `ending_at`) instead of returning `409`. It stores
+   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL and then
+   re-checks that the session is still active; if revocation won the race, it
+   deletes the new binding and rejects with `401`. If the Redis write fails a
+   brand-new session is finalized `errored` and the publish gets `503` (a
+   resumed session is not aborted mid-reconnect).
 4. MediaMTX accepts the publish and writes built-in fMP4 HLS to the shared
    `/hls` volume. The custom media image (`media/Dockerfile`, production stage)
    wraps the pinned MediaMTX 1.23.0 binary in Alpine with `openssl`, BusyBox
@@ -545,7 +555,9 @@ POST /api/channels/:id/stream-key      // not exposed yet; Phase 1 seeded
           "ingest": { "rtmps": "rtmps://host:1936/live/<key>",
                       "rtmp":  "rtmp://host:1935/live/<key>",
                       "srt":   "srt://host:8890?streamid=publish:live/<key>" } }
-  // rotate/revoke endpoints kill active sessions for that key
+  // rotate/revoke revoke active keys, end the active session
+  // (error=stream_key_revoked), kick matching MediaMTX publishers, and delete
+  // Redis media/output bindings; Phase 1 exposes this via `db:seed --rotate/--revoke`
   // SRT stream IDs require the publish: prefix in MediaMTX
 
 GET /api/streams/:id

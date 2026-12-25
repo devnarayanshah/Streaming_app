@@ -118,9 +118,12 @@ tested before the transcode ladder exists. Phase 2 switches playback to the
 worker ladder; never run both HLS outputs on one path.
 
 1. A channel owns a persistent stream key (hashed at rest, shown once,
-   rotatable). Phase 1 seeds a bootstrap channel/key with `bun run db:seed`;
-   auth comes later. A stream is the channel's broadcast metadata; a stream
-   session is one actual ingest run.
+   rotatable/revocable). Phase 1 seeds a bootstrap channel/key with
+   `bun run db:seed`; auth comes later. Rotating or revoking ends the channel's
+   active session in the same Postgres transaction (`offline`,
+   `error=stream_key_revoked`), then kicks matching MediaMTX RTMP/SRT
+   publishers and cleans the session's Redis bindings. A stream is the
+   channel's broadcast metadata; a stream session is one actual ingest run.
 2. OBS publishes to MediaMTX (`rtmp://.../live/<key>` or
    `srt://...?streamid=publish:live/<key>`). MediaMTX calls the API auth hook
    (`POST /internal/mediamtx/auth?secret=...`) for `action=publish`; reads,
@@ -128,8 +131,12 @@ worker ladder; never run both HLS outputs on one path.
    playback/pprof/ui are denied.
 3. On a valid key, the API creates a `stream_sessions` row in `ingesting`,
    rejects a second active session for the same channel, and stores
-   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL. If the
-   channel's active session is `ending` and its disconnect is still inside
+   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL. It passes the
+   active key ID into session creation and re-checks it under the channel-row
+   lock, serializing publish with rotation/revocation. After writing the Redis
+   binding it verifies the session is still active and removes the binding and
+   rejects with `401` if revocation won the race. If the channel's active
+   session is `ending` and its disconnect is still inside
    `RECONNECT_GRACE_MS`, the API resumes that same session instead of
    rejecting the reconnect; only brand-new sessions are aborted if the Redis
    binding cannot be stored. MediaMTX writes its built-in HLS files under
@@ -279,7 +286,7 @@ Redis keys (examples, namespaced):
 | Method | Path | Purpose | Status |
 |---|---|---|---|
 | `POST` | `/api/streams` | Create/update the channel's single stream; no key or playback URL in the response | implemented |
-| `POST` | `/api/channels/:id/stream-key` | Create/rotate channel key and return ingest URLs once | planned behind auth; `db:seed --rotate` for now |
+| `POST` | `/api/channels/:id/stream-key` | Create/rotate/revoke channel key and return ingest URLs once | planned behind auth; `db:seed --rotate` / `--revoke` for now |
 | `GET` | `/api/streams/:id` | Stream status, active session, available renditions | implemented |
 | `GET` | `/api/streams/:id/playback` | `offline`, or live session URL (`.../index.m3u8` in Phase 1) | implemented |
 | `POST` | `/internal/mediamtx/auth` | MediaMTX auth hook for publish/read/playback/api/metrics/pprof | implemented |
@@ -331,7 +338,14 @@ Rules:
   session/attempt and does not enqueue another transcode job. A worker's
   terminal preflight/probe/encoder failure may move `live|degraded → degraded`
   with a bounded error reason after checking the session/attempt and current
-  lease fence; a lost fence, ending session, or shutdown never reports.
+  lease fence; a lost fence, ending session, or shutdown never reports. Key
+  rotation/revocation locks the channel row, revokes active `stream_keys`, ends
+  any active session as `offline` with `stream_key_revoked`, and resets
+  `bindings_deleted_at` so Redis cleanup can be retried; after commit the
+  orchestration service kicks matching MediaMTX RTMP/SRT publishers through the
+  control API and deletes the session media/output bindings. Publish auth
+  takes the same channel lock for its active-key recheck and verifies session
+  activity again after writing the Redis binding.
 - Graceful shutdown is idempotent and bounded: API/origin stop accepting new
   connections and drain in-flight requests before closing dependencies; the
   worker stops claiming, aborts the active job as pending for reclaim, stops
@@ -434,8 +448,10 @@ should become an integration test or a runbook item as the feature lands.
   window; do not flap offline/online.
 - Second publisher using the same key: reject by default (optionally allow
   takeover); never let two sources write the same path.
-- Bad, revoked, or leaked key: reject at auth hook; support rotation that kills
-  the active session.
+- Bad, revoked, or leaked key: reject at auth hook; rotation/revocation ends
+  the active session, kicks matching MediaMTX RTMP/SRT publishers via the
+  control API, and cleans Redis bindings (retrying cleanup through
+  `bindings_deleted_at`; the CLI warns/exits non-zero if a kick fails).
 - Unsupported codec/container, VFR, interlaced, rotated, odd dimensions,
   10-bit/HDR: inspect with ffprobe; normalize or reject with a clear error.
 - Missing audio, 5.1 audio, multiple audio tracks: generate silent audio,

@@ -506,9 +506,17 @@ Worker behavior in `worker/src/`:
       (`RECONNECT_GRACE_MS`; signed `ready` hook resumes directly, with
       auth-hook and reconciler fallbacks; stale/out-of-order events are
       ignored via `last_event_at`).
-- [ ] Invalid/revoked key rejected at the auth hook (wrong/unknown key
-      returns 401; rotation currently updates the key hash and does not kill an
-      already-running session yet).
+- [x] Invalid/revoked key rejected at the auth hook: malformed/unknown/revoked
+      keys return `401`; publish passes the active key ID into session creation,
+      which re-checks it under the channel lock, and binding verifies the
+      session is still active afterwards (cleaning up and rejecting if
+      revocation won the race). `db:seed --rotate/--revoke` revokes keys and
+      ends the active session as `offline` (`stream_key_revoked`) in one
+      transaction, then kicks matching MediaMTX RTMP/SRT publishers through the
+      control API and deletes Redis media/output bindings. Kick or cleanup
+      failures warn and exit non-zero; binding cleanup is retried by the
+      reconciler via `bindings_deleted_at`, and a failed kick may require a
+      manual MediaMTX kick.
 - [ ] No audio (silent stereo fallback) and video-only sources are supported;
       audio-only is rejected. Still verify mono/5.1/multiple audio tracks on
       real sources.
@@ -521,7 +529,8 @@ Worker behavior in `worker/src/`:
 - [ ] Worker read from MediaMTX (`action=read`) is authorized internally; public
       reads are not.
 - [x] API restart does not lose stream keys (hashed keys persisted in
-      Postgres; rotate via `bun run db:seed -- --rotate`).
+      Postgres; rotate/revoke via `bun run db:seed -- --rotate` or `--revoke`,
+      which terminate matching active publishers and clean Redis bindings).
 - [ ] RTMPS/SRT port exposure and TLS/passphrase tested from outside the LAN.
 - [x] Signed lifecycle hooks (`POST /internal/hooks/ingest`) verify HMAC-SHA256
       over the exact raw body before the timestamp replay window, dedupe

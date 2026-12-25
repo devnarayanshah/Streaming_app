@@ -2,7 +2,12 @@ import { findActiveStreamKeyByHash } from "../channels/service";
 import type { Config } from "../config/env";
 import type { Db } from "../db/client";
 import { SESSION_MEDIA_TTL_SECONDS, type MediaStore } from "../media/store";
-import { finalizeSession, startSessionForChannel } from "../streams/service";
+import {
+  clearSessionBindingsCleaned,
+  finalizeSession,
+  isActiveSession,
+  startSessionForChannel,
+} from "../streams/service";
 import type { PublishDeps } from "./auth";
 
 export function createAuthDeps({
@@ -15,12 +20,12 @@ export function createAuthDeps({
   config: Config;
 }): PublishDeps {
   return {
-    async findChannelIdByKeyHash(keyHash) {
-      const key = await findActiveStreamKeyByHash(db, keyHash);
-      return key?.channelId ?? null;
+    async findActiveKeyByHash(keyHash) {
+      return findActiveStreamKeyByHash(db, keyHash);
     },
-    async startSession(channelId) {
+    async startSession({ channelId, keyId }) {
       const result = await startSessionForChannel(db, channelId, config.mediaNodeId, {
+        keyId,
         reconnectGraceMs: config.reconnectGraceMs,
       });
       if (!result.ok) {
@@ -30,6 +35,31 @@ export function createAuthDeps({
     },
     async bindMediaPath(sessionId, mediaPath) {
       await mediaStore.setSessionMediaPath(sessionId, mediaPath, SESSION_MEDIA_TTL_SECONDS);
+      if (await isActiveSession(db, sessionId)) {
+        return "bound";
+      }
+
+      // A concurrent rotation/revocation ended the session after it was
+      // created. Remove the newly written binding; if cleanup fails, the
+      // reconciler will retry because the finalized session is not marked
+      // bindings-cleaned.
+      try {
+        await mediaStore.deleteSessionMediaPath(sessionId);
+      } catch (error) {
+        console.error("failed to clean up inactive media binding", {
+          sessionId,
+          name: error instanceof Error ? error.name : "unknown",
+        });
+        try {
+          await clearSessionBindingsCleaned(db, sessionId);
+        } catch (resetError) {
+          console.error("failed to schedule inactive media binding cleanup", {
+            sessionId,
+            name: resetError instanceof Error ? resetError.name : "unknown",
+          });
+        }
+      }
+      return "inactive";
     },
     async abortSession(sessionId, error) {
       await finalizeSession(db, sessionId, "errored", error);

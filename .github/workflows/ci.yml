@@ -75,6 +75,7 @@ jobs:
           MEDIA_HOOK_SECRET: ci-smoke-secret-0123456789abcdef
           MEDIA_EVENT_SECRET: ci-smoke-event-secret-0123456789abcdef
           WORKER_HOOK_SECRET: ci-smoke-worker-secret-0123456789
+          PLAYBACK_TOKEN_SECRET: ci-smoke-playback-secret-0123456789
           RUN_RECONCILER: "false"
           RUN_OUTBOX_DISPATCHER: "false"
         run: |

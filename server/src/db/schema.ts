@@ -131,7 +131,10 @@ export const webhookEvents = pgTable(
     receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
     processedAt: timestamp("processed_at", { withTimezone: true, mode: "date" }),
   },
-  (table) => [index("webhook_events_received_idx").on(table.receivedAt)],
+  (table) => [
+    index("webhook_events_received_idx").on(table.receivedAt),
+    index("webhook_events_processed_idx").on(table.processedAt),
+  ],
 );
 
 export const outbox = pgTable(

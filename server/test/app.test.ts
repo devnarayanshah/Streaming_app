@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildApp } from "../src/app";
+import { buildApp, MAX_REQUEST_BODY_BYTES } from "../src/app";
 import { loadConfig } from "../src/config/env";
 import type { Db } from "../src/db/client";
 import type { MediaStore } from "../src/media/store";
@@ -8,6 +8,7 @@ import type { WorkerLeaseStore } from "../src/workers/lease";
 const hookSecret = "hook-secret-".padEnd(32, "x");
 const eventSecret = "event-secret-".padEnd(32, "x");
 const workerSecret = "worker-secret-".padEnd(32, "x");
+const playbackSecret = "playback-secret-".padEnd(32, "x");
 
 const config = loadConfig({
   DATABASE_URL: "postgresql://user:pass@localhost:5432/app",
@@ -15,6 +16,7 @@ const config = loadConfig({
   MEDIA_HOOK_SECRET: hookSecret,
   MEDIA_EVENT_SECRET: eventSecret,
   WORKER_HOOK_SECRET: workerSecret,
+  PLAYBACK_TOKEN_SECRET: playbackSecret,
   CORS_ORIGINS: "https://app.example",
 });
 
@@ -51,6 +53,10 @@ function appWithDb(execute: (query: unknown) => Promise<unknown> = async () => [
 }
 
 describe("app", () => {
+  test("caps production request bodies at the application JSON limit", () => {
+    expect(MAX_REQUEST_BODY_BYTES).toBe(16 * 1024);
+  });
+
   test("serves liveness without touching the database", async () => {
     const app = appWithDb(async () => {
       throw new Error("should not be called");

@@ -27,6 +27,7 @@ type SetupOptions = {
   findActiveFailure?: boolean;
   deleteMediaFailure?: boolean;
   deleteOutputFailure?: boolean;
+  deleteLeaseFailure?: boolean;
   markCleanedFailure?: boolean;
   action?: StreamKeyAction;
 };
@@ -36,6 +37,7 @@ function setup(options: SetupOptions = {}) {
   const kickedPaths: string[] = [];
   const deletedMedia: string[] = [];
   const deletedOutput: string[] = [];
+  const deletedLeases: string[] = [];
   const markedCleaned: string[] = [];
   const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
   const changed =
@@ -88,6 +90,15 @@ function setup(options: SetupOptions = {}) {
         deletedOutput.push(id);
       },
     },
+    workerLeaseStore: {
+      async deleteLease(id) {
+        events.push("delete-lease");
+        if (options.deleteLeaseFailure) {
+          throw new Error(`redis lease delete failed for ${mediaPath}`);
+        }
+        deletedLeases.push(id);
+      },
+    },
     publisherKicker: kicker,
     now: () => now,
     log: (message, meta) => logs.push({ message, meta }),
@@ -121,6 +132,7 @@ function setup(options: SetupOptions = {}) {
     kickedPaths,
     deletedMedia,
     deletedOutput,
+    deletedLeases,
     markedCleaned,
     logs,
   };
@@ -146,11 +158,18 @@ describe("changeChannelStreamKey", () => {
       bindingCleanupPending: false,
     });
     expect(h.kickedPaths).toEqual([mediaPath]);
+    expect(h.deletedLeases).toEqual([sessionId]);
     expect(h.deletedMedia).toEqual([sessionId]);
     expect(h.deletedOutput).toEqual([sessionId]);
     expect(h.markedCleaned).toEqual([sessionId]);
     expect(h.events.indexOf("change-key")).toBeLessThan(h.events.indexOf("kick"));
-    expect(h.events.indexOf("kick")).toBeLessThan(h.events.indexOf("delete-media"));
+    expect(h.events.indexOf("kick")).toBeLessThan(h.events.indexOf("delete-lease"));
+    expect(h.events.indexOf("delete-lease")).toBeLessThan(
+      h.events.indexOf("delete-media"),
+    );
+    expect(h.events.indexOf("delete-lease")).toBeLessThan(
+      h.events.indexOf("delete-output"),
+    );
   });
 
   test("returns null when the channel does not exist", async () => {
@@ -260,6 +279,24 @@ describe("changeChannelStreamKey", () => {
     expect(h.deletedOutput).toEqual([]);
     expect(h.markedCleaned).toEqual([]);
     expect(h.events).toContain("delete-output");
+  });
+
+  test("marks binding cleanup pending when worker lease deletion fails", async () => {
+    const h = setup({
+      paths: { [sessionId]: mediaPath },
+      deleteLeaseFailure: true,
+    });
+    const outcome = await h.outcome;
+
+    expect(outcome?.bindingCleanupPending).toBe(true);
+    expect(h.deletedLeases).toEqual([]);
+    expect(h.markedCleaned).toEqual([]);
+    expect(h.logs.map((entry) => entry.message)).toContain(
+      "failed to delete worker lease for changed stream key",
+    );
+    const logged = JSON.stringify(h.logs);
+    expect(logged).not.toContain(streamKey);
+    expect(logged).not.toContain(mediaPath);
   });
 
   test("marks binding cleanup pending when marking the session cleaned fails", async () => {

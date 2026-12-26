@@ -7,6 +7,7 @@ import { ingestRoutes } from "./ingest/routes";
 import type { MediaOutputStore } from "./media/output-store";
 import type { MediaStore } from "./media/store";
 import { playbackRoutes } from "./playback/routes";
+import type { ViewerPresenceStore } from "./streams/presence";
 import { streamRoutes } from "./streams/routes";
 import { systemRoutes } from "./system/routes";
 import type { WorkerLeaseStore } from "./workers/lease";
@@ -17,6 +18,9 @@ import {
 } from "./workers/service";
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
+// Passed to Bun.serve so chunked request bodies are rejected before Elysia
+// reads/parses them; the onRequest check below remains as fast-path defense.
+export const MAX_REQUEST_BODY_BYTES = MAX_JSON_BODY_BYTES;
 
 export function buildApp({
   db,
@@ -24,12 +28,14 @@ export function buildApp({
   mediaStore,
   mediaOutputStore,
   workerLeaseStore,
+  viewerPresenceStore,
 }: {
   db: Db;
   config: Config;
   mediaStore: MediaStore;
   mediaOutputStore?: MediaOutputStore;
   workerLeaseStore: WorkerLeaseStore;
+  viewerPresenceStore?: ViewerPresenceStore;
 }) {
   const workerService = createWorkerLeaseService(
     createWorkerLeaseDeps({ db, config, leaseStore: workerLeaseStore }),
@@ -82,7 +88,7 @@ export function buildApp({
       return status(500, errorBody("internal_error", "Internal server error"));
     })
     .use(systemRoutes({ db }))
-    .use(streamRoutes({ db }))
+    .use(streamRoutes({ db, viewerPresenceStore }))
     .use(playbackRoutes({ db, config, mediaOutputStore }))
     .use(ingestRoutes({ db, config, mediaStore }))
     .use(workerRoutes({ config, service: workerService }));

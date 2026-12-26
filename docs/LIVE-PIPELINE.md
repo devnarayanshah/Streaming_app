@@ -10,8 +10,8 @@ Stack roles:
 - **Next.js (`client/`)** — the web app and the video player (`hls.js`).
 - **Elysia (`server/`)** — control-plane API: streams, stream keys, lifecycle
   (including reconnect grace, the outbox -> `stream:jobs` dispatcher, playback
-  source selection, and output-binding cleanup), and worker lease/fencing
-  hooks. Not in the media path.
+  source selection, output-binding cleanup, and bounded Postgres retention
+  cleanup), and worker lease/fencing hooks. Not in the media path.
 - **MediaMTX (`media/`)** — ingest server: accepts RTMP/SRT, terminates the
   publisher connection, calls the API auth hook, writes built-in fMP4 HLS in
   Phase 1, and exposes internal API/metrics/RTSP used by the reconciler and
@@ -208,7 +208,15 @@ Notes:
   waits until variant playlists/init/segments are playable, renews its lease,
   atomically writes the session master, and then publishes
   `hls:output:<session_id> = worker/<session_id>/<run>` via a Lua CAS against
-  the current lease owner/attempt/fence. Overwriting `index.m3u8` in place on
+  the current lease owner/attempt/fence. While it keeps the lease the worker
+  refreshes that binding's TTL every third of `OUTPUT_TTL_SECONDS` (also
+  keeping the previous run's binding alive while a restarted run has not
+  published yet); a rejected refresh aborts `lease_lost`, and a transient
+  failure logs a bounded warning and retries on the next refresh interval.
+  Session finalization and key revocation delete `worker:lease:<session_id>`
+  before removing Redis bindings, so a late worker publish/refresh CAS cannot
+  recreate a cleaned binding; a lease deletion failure keeps cleanup pending
+  for retry. Overwriting `index.m3u8` in place on
   restart resets media sequence/segments under existing viewers and causes
   stalls/404s. Players will rebuffer briefly across a run switch. Existing
   hls.js sessions keep polling the old variant playlist until they hit an
@@ -260,14 +268,27 @@ Implemented origin (`origin/`) behavior:
   `/health` returns `{"status":"ok"}` without a DB dependency.
 - `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`; `video/mp4` for
   `.m4s`/`.mp4`; `video/iso.segment` is acceptable for segment files.
-- Only `GET`, `HEAD`, `OPTIONS`; no autoindex, no directory listing; serve
-  only the `/hls` root.
+- Only `GET`, `HEAD`, `OPTIONS` for media, plus `POST` on
+  `/hls/<sessionId>/token` for playback-cookie exchange; no autoindex, no
+  directory listing; serve only the `/hls` root.
 - CORS: allow configured origins (`CORS_ORIGINS`; `http://localhost:3000` in
-  dev, `http://localhost:3001` in prod), `GET`/`HEAD`/`OPTIONS`, and the
-  `Range` header. Reject/omit CORS for unknown origins and avoid wildcard
-  origins if signed cookies are added later. Every response sends
+  dev, `http://localhost:3001` in prod), `GET`/`HEAD`/`POST`/`OPTIONS`, and the
+  `Range`/`Content-Type` headers. Reject/omit CORS for unknown origins;
+  credentials are enabled only for allowlisted origins. Every response sends
   `Vary: Origin`, including disallowed/no-Origin requests and cacheable
   segments, because CORS headers depend on the request origin.
+- Playback auth: `/api/streams/:id/playback` returns a short-lived
+  session-bound HMAC token (`PLAYBACK_TOKEN_SECRET`, TTL
+  `PLAYBACK_TOKEN_TTL_MS`, default 120s). `POST /hls/<sessionId>/token` accepts
+  a JSON body (max 4 KiB), validates signature, expiry, and session match, and
+  sets `hls_playback=<token>; Path=/hls/<sessionId>; Max-Age=...; HttpOnly;
+  SameSite=Lax|Strict|None[; Secure]`. Media GET/HEAD requests require a valid
+  cookie for that session and get `403` `no-store` otherwise, before Redis/disk
+  access. Token/expiry errors are generic and never echo the token; tokens are
+  never accepted in URL queries or logged. After expiry the player re-calls the
+  playback API and repeats the exchange. Cross-origin players must send
+  credentials (hls.js `withCredentials`, native `crossOrigin="use-credentials"`);
+  use `SameSite=None` with `Secure` when frontend and origin are cross-site.
 - Ranges: single byte range (`206` with `Content-Range`, `Accept-Ranges`),
   which players use for init/segment requests; malformed ranges return 416.
 - Caching: playlists send `no-cache, no-store, must-revalidate` and errors send
@@ -386,24 +407,42 @@ path with the stream key):
 
 ```bash
 curl http://localhost:8000/api/streams/<STREAM_ID>/playback
-# {"status":"live","url":"http://localhost:8080/hls/<SESSION_ID>/master.m3u8","expiresAt":null}
+# {"status":"live","url":"http://localhost:8080/hls/<SESSION_ID>/master.m3u8",
+#  "expiresAt":"<ISO-8601>","token":"v1.<payload>.<hmac>"}
 # Falls back to .../<SESSION_ID>/index.m3u8 until the worker publishes hls:output.
 ```
 
-Check the Phase 2 worker output (or Phase 1 fallback):
+Exchange the token for an `HttpOnly`, session-path-scoped cookie before fetching
+media (never put tokens in URLs):
+
+```bash
+PLAYBACK=$(curl -sS http://localhost:8000/api/streams/<STREAM_ID>/playback)
+TOKEN=$(printf '%s' "$PLAYBACK" | jq -r .token)
+SESSION_ID=$(printf '%s' "$PLAYBACK" | jq -r '.url' | awk -F/ '{print $(NF-1)}')
+curl -sS -o /dev/null -c /tmp/hls-cookies \
+  -H 'content-type: application/json' -H 'origin: http://localhost:3000' \
+  -d "{\"token\":\"$TOKEN\"}" "http://localhost:8080/hls/$SESSION_ID/token"
+curl -i -b /tmp/hls-cookies "http://localhost:8080/hls/$SESSION_ID/master.m3u8"
+```
+
+Check the Phase 2 worker output (or Phase 1 fallback). Every origin media
+request needs the cookie from the exchange above; pass `-b /tmp/hls-cookies`:
 
 ```bash
 # master.m3u8 lists <run>/<variant>/index.m3u8 when the worker is active
-curl -i http://localhost:8080/hls/<SESSION_ID>/master.m3u8
-curl -sS http://localhost:8080/hls/<SESSION_ID>/1/0/index.m3u8
-curl -sS http://localhost:8080/hls/<SESSION_ID>/1/0/init.mp4
+curl -i -b /tmp/hls-cookies http://localhost:8080/hls/<SESSION_ID>/master.m3u8
+curl -sS -b /tmp/hls-cookies http://localhost:8080/hls/<SESSION_ID>/1/0/index.m3u8
+curl -sS -b /tmp/hls-cookies http://localhost:8080/hls/<SESSION_ID>/1/0/init.mp4
 
 # Phase 1 passthrough entry playlist and variant playlists
-curl -i http://localhost:8080/hls/<SESSION_ID>/index.m3u8
-curl -sS http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
-ffprobe -v error -show_streams \
+curl -i -b /tmp/hls-cookies http://localhost:8080/hls/<SESSION_ID>/index.m3u8
+curl -sS -b /tmp/hls-cookies http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
+COOKIE=$(awk '$6 == "hls_playback" {print $7}' /tmp/hls-cookies)
+ffprobe -v error -headers "Cookie: hls_playback=$COOKIE" -show_streams \
   http://localhost:8080/hls/<SESSION_ID>/video1_stream.m3u8
 ```
+
+Delete `/tmp/hls-cookies` when done; it contains a bearer token.
 
 Playlist/variant names in Phase 1 come from `index.m3u8` and vary by source
 (e.g. `video1_stream.m3u8`, `audio2_stream.m3u8`), so read them rather than
@@ -566,6 +605,12 @@ Worker behavior in `worker/src/`:
       `ingesting -> live`; the short-lived MediaMTX shipper creates UUID event
       IDs, signs with `MEDIA_EVENT_SECRET`, retries briefly, and never logs
       URL/path/secret (server tests + media image mock-server smoke).
+- [x] Bounded Postgres retention cleanup deletes processed `webhook_events`
+      older than 30 days and terminal `outbox` rows older than 7 days by
+      default in 1,000-row `FOR UPDATE SKIP LOCKED` batches (max 50 batches
+      per table per tick); pending outbox rows and unprocessed events are
+      kept, each table fails independently with bounded logs, and shutdown
+      waits for an in-flight tick (server unit tests).
 
 ### Transcode and packaging
 
@@ -598,7 +643,11 @@ Worker behavior in `worker/src/`:
       multi-variant, video-only, portrait no-upscale).
 - [x] Output binding `hls:output:<sessionId>` is published only after a fresh
       lease renewal via Lua CAS on owner/attempt/fence; stale ownership cannot
-      overwrite or clear a newer worker's binding.
+      overwrite or clear a newer worker's binding, and the lease-owning worker
+      refreshes the binding TTL every third of `OUTPUT_TTL_SECONDS` (including
+      the prior run while a restarted run has not published yet). Finalization
+      and key revocation delete `worker:lease:<sessionId>` before Redis
+      bindings so a late worker publish/refresh CAS cannot recreate them.
 - [x] Sweeper removes expired segments, old runs, inactive session dirs, and
       stale temp files, and enforces the disk watermark (unit-tested).
 - [ ] FFmpeg killed with `SIGKILL`: supervisor restarts in a new run
@@ -636,8 +685,11 @@ Worker behavior in `worker/src/`:
 - [ ] ABR switches down on throttled network and back up when it improves.
 - [ ] Backgrounding the tab and returning does not leave the player stuck.
 - [ ] Unmounting the player destroys hls.js and stops network requests.
-- [ ] Token expiry (when tokens land) refreshes without a full page reload.
-- [ ] Signed playback cookies/URLs do not end up in CDN cache keys or logs.
+- [x] Backend playback auth: API mints short-lived session tokens and the
+      origin exchanges them for `HttpOnly` session-path cookies, rejecting
+      missing/expired/wrong-session cookies with `403` before storage lookup.
+- [ ] Token expiry refreshes in the player without a full page reload.
+- [ ] Signed playback cookies/tokens do not end up in CDN cache keys or logs.
 
 ## Acceptance criteria
 

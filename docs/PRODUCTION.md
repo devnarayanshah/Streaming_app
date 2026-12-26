@@ -85,9 +85,11 @@ bootstrap channel/key in Postgres, `--rotate` replaces the hash and prints the
 new key once, and `--revoke` revokes without issuing a replacement. Rotation
 and revocation lock the channel row, revoke active keys, end any active session
 as `offline` with `error=stream_key_revoked`, then terminate matching MediaMTX
-RTMP/SRT publishers and delete the session's Redis media/output bindings. The
-CLI warns and exits non-zero if the kick or cleanup fails; binding cleanup is
-retried by the reconciler via `bindings_deleted_at`, and an authenticated API
+RTMP/SRT publishers, delete the session worker lease, and delete the session's
+Redis media/output bindings (lease first, so a late worker binding refresh
+cannot recreate them). The CLI warns and exits non-zero if the kick or cleanup
+fails; binding cleanup is retried by the reconciler via
+`bindings_deleted_at`, and an authenticated API
 for these actions is later work. In-memory keys that vanish on API restart are
 not used.
 
@@ -110,8 +112,10 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    in `ingesting`. Session creation passes the active key ID and re-checks
    under the channel-row lock that the key is still active, so a concurrent
    rotation/revocation cannot race a publish. If the channel's active session
-   is `ending` and still inside `RECONNECT_GRACE_MS`, the API resumes that same
-   session (refreshing `ending_at`) instead of returning `409`. It stores
+   is `ending` and still inside `RECONNECT_GRACE_MS`, the API locks that session
+   row `FOR UPDATE` and resumes it (refreshing `ending_at` only while the row
+   is still `ending` with the locked timestamp, so a concurrent lifecycle
+   transition wins) instead of returning `409`. It stores
    `hls:session:<sessionId> -> live/<key>` in Redis with a TTL and then
    re-checks that the session is still active; if revocation won the race, it
    deletes the new binding and rejects with `401`. If the Redis write fails a
@@ -135,8 +139,13 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    enqueueing another job. Each API node still runs a reconciler scoped to its
    `MEDIA_NODE_ID` under a Redis compare-and-expire lease as a safety net for
    missed hooks, startup-grace expiry, idle-publisher timeout, and
-   finalization/binding cleanup. If MediaMTX is unreachable, sessions wait for
-   the next tick rather than flapping offline. Ready `live|degraded` sessions
+   finalization/binding cleanup. The reconciler refreshes the lease every third
+   of its TTL during a running tick without overlapping refreshes; a lost lease
+   stops refreshes and is reacquired on the next tick. Path polling uses
+   paginated `/v3/paths/list` calls (1000 per page, stopping at `pageCount` or
+   a short page, capped at 100 pages), and malformed responses fail without
+   echoing paths or keys. If MediaMTX is unreachable, sessions wait for the
+   next tick rather than flapping offline. Ready `live|degraded` sessions
    with a known `inboundBytes`/`bytesReceived` are tracked in
    `ingest:progress:<sessionId>` and kicked/finalized as `errored`
    (`ingest_idle`) after `INGEST_IDLE_TIMEOUT_MS` without byte progress; see
@@ -151,7 +160,9 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    the worker lease below makes duplicate delivery safe. The fake worker
    (`bun run worker:fake`) consumes the stream group `workers`, acquires a
    lease, heartbeats during simulated work, resolves the ingest binding from
-   Redis without logging it, releases the lease, and ACKs.
+   Redis without logging it, releases the lease, and ACKs. The API also runs an
+   hourly bounded Postgres retention cleanup for processed webhook events and
+   terminal outbox rows; see the retention contract below.
 6. The origin service serves the session through a public session ID only;
    `GET /api/streams/:id/playback` returns
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8` once `live`. The stream key
@@ -183,6 +194,16 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 - `POST /internal/workers/heartbeat` with
   `{sessionId, attempt, workerId, fence}` refreshes the TTL; stale tokens or
   expired leases return `409 lease_lost`.
+- Session finalization (reconciler cleanup) and stream-key rotation/revocation
+  delete `worker:lease:<sessionId>` before deleting Redis media/output
+  bindings, so a late worker publish/refresh Lua CAS cannot recreate cleaned
+  bindings; a failed lease deletion keeps cleanup pending for retry and is
+  logged with bounded metadata.
+- The worker refreshes its `hls:output:<sessionId>` binding TTL every third of
+  `OUTPUT_TTL_SECONDS` while it owns the lease (including the prior run's
+  binding during a restart before the new run publishes), aborting
+  `lease_lost` if the Lua ownership CAS rejects the refresh. Transient refresh
+  failures log bounded metadata and retry on the next refresh interval.
 - `POST /internal/workers/release` with the same token deletes the lease;
   stale tokens return `409 lease_lost`.
 - `POST /internal/workers/status` with the same token plus
@@ -233,6 +254,25 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 - Binding cleanup clears the progress key; a clear failure is logged without
   blocking `bindings_deleted_at`.
 
+**Retention cleanup contract (implemented in the API):**
+
+- `RUN_RETENTION_CLEANUP` (default `true`) starts a scheduler that waits
+  `RETENTION_CLEANUP_INTERVAL_MS` (default `3600000`, range `1000..86400000`)
+  before its first tick and between ticks, so startup and migrations are not
+  contended. Shutdown clears the timer and waits for an in-flight tick.
+- Processed `webhook_events` (`processed_at` not null and older than
+  `WEBHOOK_EVENT_RETENTION_MS`, default 30 days, range
+  `60000..31536000000`) and terminal `outbox` rows (`published_at` or
+  `failed_at` older than `OUTBOX_RETENTION_MS`, default 7 days, same range)
+  are deleted in batches of 1,000 rows, at most 50 batches per table per tick.
+  Rows are claimed with `FOR UPDATE SKIP LOCKED`; pending outbox rows and
+  unprocessed webhook events are never selected. Full batches continue until
+  a short batch or the batch cap, leaving any remainder for the next tick.
+- Each table runs independently: a failure or malformed delete count in one
+  logs only `{step, name}` (never raw errors or row data) and still processes
+  the other table. Unexpected scheduler errors log only the error name, and
+  deletion totals are logged only when nonzero.
+
 **Phase 2 target (worker + reliable events):**
 
 1. Signed event delivery is implemented in Phase 1: `media/ship-event.sh` is
@@ -266,19 +306,28 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 1. Viewer opens `/watch/<stream>`. Next.js calls the API for playback info.
 2. Before any session exists the API returns `status: "offline"` — there is no
    playback URL at stream creation. Once live, it returns the session-specific
-   HLS URL (plus signed cookie/token details later). Playback then goes
-   straight to the CDN/origin — no API in the data path.
+   HLS URL, its expiry, and a short-lived session-bound token signed with
+   `PLAYBACK_TOKEN_SECRET`. The player exchanges the token with the origin
+   (`POST /hls/<sessionId>/token`) for an `HttpOnly` cookie scoped to
+   `/hls/<sessionId>`; afterward playback goes straight to the CDN/origin — no
+   API in the data path. Tokens are sent in a POST body, never in playback
+   URLs or logs.
 3. `hls.js` fetches the master playlist (`index.m3u8` from MediaMTX in Phase
    1, `master.m3u8` from the worker in Phase 2), picks a rendition from
    bandwidth/resolution/codec, fetches segments, and runs ABR. Safari/iOS uses
-   native HLS. On a persistent stall (e.g. worker attempt switch), the player
-   reloads playback info/master with backoff instead of waiting forever; it
-   also refreshes tokens without a page reload when playback auth lands. If the
-   origin briefly loses Redis it keeps serving an active session from a
+   native HLS. Every media request must carry a valid, unexpired cookie for
+   that session; the Bun origin rejects missing/invalid cookies with `403`
+   (`no-store`) before touching Redis or disk. On expiry the client re-calls
+   `/api/streams/:id/playback` and exchanges the new token, refreshing without
+   a page reload. On a persistent stall (e.g. worker attempt switch), the
+   player reloads playback info/master with backoff instead of waiting forever.
+   If the origin briefly loses Redis it keeps serving an active session from a
    bounded local mapping cache instead of returning 503 mid-playback.
 4. Player sends optional QoS/analytics heartbeats (startup time, rebuffer,
-   rendition switches) to the API/analytics endpoint. Viewer presence is
-   tracked separately in Redis.
+   rendition switches) to the API/analytics endpoint. Viewer presence uses a
+   separate heartbeat with a random viewer UUID while the session is
+   `live`/`degraded`; the API stores it only in Redis and returns an
+   approximate `viewerCount` from stream status.
 5. Existing playback and active FFmpeg workers continue if the API/DB/Redis
    goes down. **Starting a new stream, starting a new worker, or reconnecting a
    publisher needs the control plane** (auth hook/outbox/queue). That is the
@@ -313,10 +362,23 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 
 ### Viewer counts
 
-- Client heartbeat (e.g., every 15–30s) with a viewer/session ID.
-- Redis keys with TTL per stream; approximate count via cardinality structure
-  (HyperLogLog or sliding sets) rather than a DB write per viewer. Display
-  approximate counts; exact numbers are not worth a database load.
+- Implemented as a client heartbeat: the player generates a random UUID
+  `viewerId` per viewing session and sends
+  `POST /api/streams/:id/viewers/heartbeat` every 15 seconds while playback is
+  active. Heartbeats for unknown streams return `404`, non-live sessions return
+  `409 stream_not_live`, invalid bodies return `400`, and Redis failures return
+  `503 presence_unavailable`.
+- Redis key `presence:viewers:<streamId>` is a sorted set of viewer UUIDs
+  scored by their expiry timestamp. An atomic Lua touch prunes expired members,
+  refreshes the caller's 30-second expiry, caps the set at 100,000 viewers per
+  stream (evicting the least-recently-seen entries), and sets a 60-second key
+  TTL. There are no Postgres writes per viewer or per heartbeat;
+  `viewer_peak` remains unused for now.
+- `GET /api/streams/:id` returns `viewerCount`: `0` while offline/ending, the
+  count of unexpired scores via `ZCOUNT` for `live`/`degraded`, or `null` when
+  presence cannot be read. Display approximate counts only; they are
+  best-effort and spoofable, so never use them for authorization. Logs include
+  only stream ID and error name, never viewer IDs.
 
 ## 3. Component choices (what to use)
 
@@ -531,7 +593,8 @@ create table webhook_events (
 );
 
 create index webhook_events_received_idx on webhook_events (received_at);
--- retention job purges processed events older than N days
+create index webhook_events_processed_idx on webhook_events (processed_at);
+-- hourly retention cleanup deletes processed events older than 30 days by default
 
 create table outbox (
   id            bigserial primary key,
@@ -548,6 +611,7 @@ create table outbox (
 create index outbox_pending_idx
   on outbox (next_attempt_at, created_at)
   where published_at is null and failed_at is null;
+-- hourly retention cleanup deletes terminal rows older than 7 days by default
 
 create table recordings (
   id           uuid primary key default gen_random_uuid(),
@@ -567,6 +631,9 @@ fencing token renewed by heartbeat — long-running jobs are never protected
 by a queue message staying pending for hours.
 
 ### API contracts (initial)
+
+The production server caps request bodies at 16 KiB via Bun's
+`maxRequestBodySize` in addition to the app-level body checks.
 
 ```
 POST /api/streams
@@ -589,18 +656,41 @@ POST /api/channels/:id/stream-key      // not exposed yet; Phase 1 seeded
 GET /api/streams/:id
   200:  { "id": "...", "channelId": "...", "title": "...",
           "status": "offline|live|degraded",
+          "viewerCount": 42,            // approximate; 0 offline, null if lookup fails
           "session": null | {
             "id": "...", "status": "ingesting|transcoding|live|degraded|ending",
             "attempt": 1, "startedAt": "<ISO-8601>",
             "renditions": [{ "name": "720p", "bitrate": 3100000 }] } }
-  // viewers is planned, not part of the current response
+
+POST /api/streams/:id/viewers/heartbeat
+  body: { "viewerId": "<uuid>" }        // random UUID per viewing session
+  200:  { "ok": true, "viewerCount": 42 }
+  400:  invalid body/UUID
+  404:  stream_not_found
+  409:  stream_not_live                 // active session is not live/degraded
+  503:  presence_unavailable            // Redis lookup/update failed
 
 GET /api/streams/:id/playback
   200:  { "status": "offline" }
   or
   200:  { "status": "live",
           "url": "https://cdn.../hls/<session>/index.m3u8",  // Phase 1 MediaMTX master; Phase 2 master.m3u8
-          "expiresAt": null }         // signed cookie/token added with playback auth
+          "expiresAt": "<ISO-8601>",  // PLAYBACK_TOKEN_TTL_MS from now (default 120s)
+          "token": "v1.<base64url(payload)>.<base64url(hmac)>" }
+  // token payload is {"sid":"<session uuid>","exp":<unix seconds>}; HMAC-SHA256
+  // over "v1.<payload>" with PLAYBACK_TOKEN_SECRET; never logged or put in URLs
+
+POST /hls/<sessionId>/token              // on the origin, not the API
+  body: { "token": "<v1 token>" }         // JSON, max 4 KiB, allowed/missing Origin
+  204:  Set-Cookie: hls_playback=<token>; Path=/hls/<sessionId>; Max-Age=<secs>;
+                    HttpOnly; SameSite=Lax|Strict|None[; Secure]
+  400:  invalid body
+  403:  invalid/expired/wrong-session token, or disallowed browser Origin
+  404:  playback auth not configured / malformed session path
+  405:  non-POST (Allow: POST, OPTIONS)
+  413:  body over 4 KiB
+  // subsequent GET/HEAD /hls/<sessionId>/... require this cookie; missing or
+  // invalid cookies return 403 no-store before any Redis/file lookup
 
 GET /health                            // liveness, no DB dependency
   200:  { "status": "ok" }
@@ -656,16 +746,18 @@ POST /internal/workers/status           // x-worker-secret + private peer
 Outbox jobs use topic `transcode.start` and the keyless JSON payload
 `{"version":1,"sessionId","streamId","channelId","attempt","ingestNode"}`;
 the dispatcher claims due pending rows (`published_at`/`failed_at` null and
-`next_attempt_at <= now()`), publishes them to Redis Stream `stream:jobs`, and
+`next_attempt_at <= now()`), publishes them to Redis Stream `stream:jobs`
+(each publish applies approximate `MAXLEN ~ 100000` retention), and
 marks `published_at` (or records a safe `last_error` code and schedules a retry
 with exponential backoff: `1s` base, `60s` cap, `OUTBOX_MAX_ATTEMPTS=10`).
 Permanent `invalid_payload` failures and exhausted rows set `failed_at` and are
 excluded from future claims so they cannot block later jobs; lag and
 dead-letter counts should be alerted. Delivery is at-least-once and worker
-leases deduplicate by session/attempt. Finalized sessions whose Redis
-media/output binding deletion failed remain eligible for retry via
+leases deduplicate by session/attempt. Finalized sessions whose worker lease
+or Redis media/output binding deletion failed remain eligible for retry via
 `bindings_deleted_at`, independent of active sessions or MediaMTX
-availability.
+availability; cleanup deletes the worker lease before the bindings so a late
+worker refresh cannot recreate them.
 
 MediaMTX's built-in hooks do not carry an event ID, so the event shipper adds
 `eventId`, timestamp, and HMAC signature. The signature is verified over the
@@ -718,7 +810,9 @@ new publishes with a clear error rather than degrading everyone.
   leases/heartbeats, and origin playlists. Fix missing sessions, end stale ones
   after timeout, re-enqueue failed jobs from outbox/DB, clean orphan attempt
   directories. Reconciler must be safe to run concurrently on multiple API
-  instances (compare-and-set / advisory locks).
+  instances (compare-and-set / advisory locks). The current implementation
+  refreshes its Redis lease during long ticks and paginates MediaMTX path
+  listings (1000 per page, capped at 100 pages).
 - **Idempotency:** every webhook, job, and state transition has an ID and is
   safe to retry; use compare-and-set transitions, not read-modify-write.
 - **Outbox:** side effects from DB changes go through the `outbox` table and a
@@ -746,9 +840,11 @@ new publishes with a clear error rather than degrading everyone.
   when the publisher vanishes instead of hanging.
 - **Backpressure:** bounded queues; worker refuses new sessions when saturated
   (retry with delay / DLQ after max retries); never grow unbounded memory for
-  jobs.
+  jobs. The API trims `stream:jobs` with approximate `MAXLEN ~ 100000`
+  retention.
 - **Graceful shutdown:** API stops accepting HTTP connections, drains
-  in-flight requests, stops reconciler/outbox loops, and closes Redis/Postgres;
+  in-flight requests, stops reconciler/outbox/retention loops, and closes
+  Redis/Postgres;
   origin stops accepting connections, drains in-flight responses, and closes
   Redis; worker stops claiming jobs, aborts the active job with reason
   `shutdown` (leaving its stream entry pending for reclaim), stops FFmpeg via
@@ -758,9 +854,11 @@ new publishes with a clear error rather than degrading everyone.
   failure, force-exit after a 20s shutdown deadline, and force-exit immediately
   on a second signal. Ingest keeps streams until encoders reconnect elsewhere.
   VOD upload/finalization is not implemented yet.
-- **Cleanup:** sweeper removes old attempts/segments beyond the retention
-  margin, expired sessions after a delay, and orphan FFmpeg processes on
-  worker restart. Cleanup must be idempotent.
+- **Cleanup:** the API retention scheduler deletes processed webhook events
+  and terminal outbox rows past their configured windows in bounded
+  skip-locked batches; the worker sweeper removes old attempts/segments beyond
+  the retention margin, expired sessions after a delay, and orphan FFmpeg
+  processes on worker restart. Cleanup must be idempotent.
 - **Runbooks to write:** stream stuck in `ingesting`; worker crash-loop; FFmpeg
   restart loop; disk > 80%; origin down; stale master/playlist; CDN purge;
   Postgres/Redis down; key leaked/rotated; certificate expiry; VOD upload
@@ -782,10 +880,14 @@ new publishes with a clear error rather than degrading everyone.
   SRT (optionally passphrase-encrypted) when ingest is exposed publicly.
 - Worker reads from MediaMTX are authenticated (`action=read`) and limited to
   the private network; do not allow arbitrary public RTSP/HLS reads.
-- Playback auth later: short-lived signed cookies (or signed URLs with CDN
-  cache-key exclusion) validated at the CDN, with refresh/grace. Keep tokens
-  out of CDN cache keys and logs; configure `Access-Control-Allow-Credentials`
-  and non-wildcard origins if cookies are cross-origin.
+- Playback auth: the API mints short-lived, session-bound HMAC tokens; the
+  Bun origin exchanges them for `HttpOnly` session-path cookies and verifies
+  them on every media request (with expiry refresh by re-calling the playback
+  API). Keep tokens/cookies out of URLs, CDN cache keys, and logs; configure
+  `Access-Control-Allow-Credentials` with non-wildcard origins and use
+  `SameSite=None; Secure` when frontend and origin are cross-site. If a CDN
+  fronts the origin, configure equivalent signed-cookie validation there or
+  forward cookies to the origin without caching on the cookie.
 - Network separation: ingest hostnames/ports separated from API and origin;
   MediaMTX control API/metrics on private ports with auth/firewall; Postgres/
   Redis on private Docker networks; origin reachable only by CDN/edge. Serve
@@ -868,17 +970,20 @@ Implemented:
   `runOnOffline` lifecycle hooks, internal API/metrics, no WebRTC.
 - `server/`: Postgres schema/migrations + bootstrap channel/key persisted in
   Postgres, `POST /api/streams`, `GET /api/streams/:id`,
-  `GET /api/streams/:id/playback`, MediaMTX auth hook with Redis session
+  `POST /api/streams/:id/viewers/heartbeat` (Redis presence/count),
+  `GET /api/streams/:id/playback` (short-lived signed playback token),
+  MediaMTX auth hook with Redis session
   mapping, signed/idempotent `POST /internal/hooks/ingest` with
   `webhook_events` dedupe, sanitized payloads, `last_event_at` ordering, and
   Redis binding ownership checks, per-node path reconciler with Redis lease,
   reconnect grace (`ending_at`), and idle-publisher timeout, transactional
   outbox dispatcher (`transcode.start` -> `stream:jobs`), worker lease/fencing
-  hooks + private routes, fake worker consumer, CORS/body limits/security
-  headers, `/health` + `/ready`.
+  hooks + private routes, fake worker consumer, bounded Postgres retention
+  cleanup, CORS/body limits/security headers, `/health` + `/ready`.
 - `origin/`: Bun HLS origin serving `/hls/<sessionId>/<file>` from the shared
-  volume via Redis lookup, CORS, HEAD, single byte ranges, cache headers, and a
-  bounded mapping cache for short Redis outages.
+  volume via Redis lookup, CORS, HEAD, single byte ranges, cache headers, a
+  bounded mapping cache for short Redis outages, and signed-token to HttpOnly
+  session-cookie exchange plus per-request cookie verification.
 - Verified end to end with synthetic `ffmpeg -f lavfi` publishers over RTMP
   and SRT in dev and prod profiles: auth hook, live transition, playlist and
   segment delivery, wrong-key/duplicate denial, and offline cleanup. Also
@@ -907,14 +1012,16 @@ Remaining Phase 1:
 **Phase 3 — lifecycle and persistence**
 - Most pieces are implemented in Phases 1–2: Drizzle/Postgres schema +
   migrations, state machine, outbox/dispatcher, reconciler, signed/idempotent
-  hooks with webhook dedupe, Redis Streams jobs + leases/fencing. Remaining:
-  presence viewer counts and retention/cleanup jobs.
+  hooks with webhook dedupe, Redis Streams jobs + leases/fencing, Redis viewer
+  presence/counts, and bounded Postgres retention cleanup. Remaining:
+  client-side heartbeat wiring.
 
 **Phase 4 — interactivity and low latency**
 - LL-HLS via a packager/remux that supports it (MediaMTX/OvenMediaEngine or
   dedicated packager; not FFmpeg's HLS muxer) or WebRTC for sub-second; chat
-  WebSocket + Redis Pub/Sub; signed playback cookies/tokens; continuous
-  recordings/VOD upload to S3/R2/MinIO.
+  WebSocket + Redis Pub/Sub; continuous recordings/VOD upload to S3/R2/MinIO.
+  Signed playback tokens + origin cookie verification are implemented on the
+  backend; player token refresh/exchange wiring remains.
 
 **Phase 5 — scale and production hardening**
 - Split ingest nodes and media nodes (worker+origin pairs), CDN, GPU workers,

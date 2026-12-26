@@ -50,3 +50,46 @@ describe("playback", () => {
     ).toEqual({ status: "offline" });
   });
 });
+
+describe("signed playback", () => {
+  const secret = "p".repeat(32);
+  const now = new Date(1_700_000_000_000);
+
+  test("mints a short-lived session token for live playback only", () => {
+    const live = resolvePlayback(
+      base,
+      { id: sessionId, status: "live" },
+      { signing: { secret, ttlMs: 120_000, now } },
+    );
+    expect(live).toEqual({
+      status: "live",
+      url: `${base}/${sessionId}/index.m3u8`,
+      expiresAt: "2023-11-14T22:15:20.000Z",
+      token:
+        "v1.eyJzaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJleHAiOjE3MDAwMDAxMjB9.kMcgyVgz0hkcHkz5c1Sh0wBR2r25vrLsKu87YDdRpNg",
+    });
+
+    const degraded = resolvePlayback(
+      base,
+      { id: sessionId, status: "degraded" },
+      { signing: { secret, ttlMs: 120_000, now }, workerOutput: true },
+    );
+    expect(degraded.status).toBe("live");
+    if (degraded.status === "live") {
+      expect(degraded.url).toBe(`${base}/${sessionId}/master.m3u8`);
+      expect(degraded.expiresAt).toBe("2023-11-14T22:15:20.000Z");
+      expect(degraded.token).toStartWith("v1.");
+    }
+
+    expect(
+      resolvePlayback(
+        base,
+        { id: sessionId, status: "ending" },
+        { signing: { secret, ttlMs: 120_000, now } },
+      ),
+    ).toEqual({ status: "offline" });
+    expect(
+      resolvePlayback(base, null, { signing: { secret, ttlMs: 120_000, now } }),
+    ).toEqual({ status: "offline" });
+  });
+});

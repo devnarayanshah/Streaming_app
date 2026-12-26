@@ -160,6 +160,9 @@ export type WorkerLeaseInspection =
 
 export interface WorkerLeaseInspector {
   inspect(sessionId: string): Promise<WorkerLeaseInspection>;
+  // Session finalization invalidates the lease before deleting Redis
+  // bindings, so a late worker publish/refresh CAS cannot recreate them.
+  deleteLease(sessionId: string): Promise<void>;
 }
 
 function parseAcquireResult(raw: unknown): LeaseAcquireResult {
@@ -301,5 +304,9 @@ export class RedisWorkerLeaseStore
       workerLeaseSeenKey(sessionId),
     );
     return parseInspectionResult(raw);
+  }
+
+  async deleteLease(sessionId: string): Promise<void> {
+    await this.redis.del(workerLeaseKey(sessionId));
   }
 }

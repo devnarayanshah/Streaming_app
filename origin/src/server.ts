@@ -41,6 +41,11 @@ export function startServer({ config, redis }: { config: OriginConfig; redis: Re
     corsOrigins: config.corsOrigins,
     getMediaPath,
     getOutputPath,
+    playbackAuth: {
+      secret: config.playbackTokenSecret,
+      cookieSameSite: config.playbackCookieSameSite,
+      cookieSecure: config.playbackCookieSecure,
+    },
   });
 
   return Bun.serve({

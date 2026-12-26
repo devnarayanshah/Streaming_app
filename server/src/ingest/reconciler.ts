@@ -204,6 +204,17 @@ async function cleanupSessionBindings(
   now: Date,
 ): Promise<boolean> {
   let ok = true;
+  // Invalidate worker ownership first: the output binding CAS requires this
+  // lease, so a late worker refresh cannot recreate bindings after cleanup.
+  try {
+    await deps.workerLeaseStore.deleteLease(sessionId);
+  } catch (error) {
+    ok = false;
+    deps.log?.("failed to delete worker lease", {
+      sessionId,
+      name: error instanceof Error ? error.name : "unknown",
+    });
+  }
   try {
     await deps.mediaStore.deleteSessionMediaPath(sessionId);
   } catch (error) {
@@ -435,6 +446,8 @@ export function startReconciler({
   workerLeaseGraceMs,
   now,
   log = () => {},
+  services,
+  lockTtlMs: lockTtlMsOverride,
 }: {
   db: Db;
   nodeId: string;
@@ -452,15 +465,60 @@ export function startReconciler({
   workerLeaseGraceMs?: number;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
+  services?: Partial<ReconcileServices>;
+  lockTtlMs?: number;
 }): ReconcilerHandle {
   const owner = randomUUID();
-  const lockTtlMs = Math.max(intervalMs * 3, 5000);
+  const lockTtlMs = lockTtlMsOverride ?? Math.max(intervalMs * 3, 5000);
+  // Refresh well before the lease can expire so one slow reconciliation pass
+  // cannot hand the lock to another API replica mid-tick.
+  const lockHeartbeatMs = Math.max(1, Math.floor(lockTtlMs / 3));
   let stopped = false;
   let holdingLock = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
 
+  const waitForRefresh = async (pending: Promise<void> | null) => {
+    if (pending) await pending.catch(() => {});
+  };
+
   const tick = async () => {
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let refreshInFlight: Promise<void> | null = null;
+    let lockLost = false;
+
+    const stopHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const refreshLock = () => {
+      if (lockLost || refreshInFlight) return;
+      const run = (async () => {
+        try {
+          const renewed = await lock.refresh(owner, lockTtlMs);
+          if (!renewed) {
+            lockLost = true;
+            holdingLock = false;
+            stopHeartbeat();
+            log("reconciler lock lost");
+          }
+        } catch (error) {
+          // A transient refresh failure is retried on the next heartbeat; the
+          // lease may still be held until its TTL expires.
+          log("reconciler lock refresh failed", {
+            name: error instanceof Error ? error.name : "unknown",
+          });
+        }
+      })();
+      refreshInFlight = run;
+      void run.finally(() => {
+        if (refreshInFlight === run) refreshInFlight = null;
+      });
+    };
+
     try {
       if (!holdingLock) {
         holdingLock = await lock.acquire(owner, lockTtlMs);
@@ -471,6 +529,7 @@ export function startReconciler({
         return;
       }
 
+      heartbeatTimer = setInterval(refreshLock, lockHeartbeatMs);
       try {
         const summary = await reconcileOnce({
           db,
@@ -486,6 +545,7 @@ export function startReconciler({
           ingestIdleTimeoutMs,
           workerLeaseTtlMs,
           workerLeaseGraceMs,
+          services,
         });
         if (
           summary.markedLive > 0 ||
@@ -503,6 +563,8 @@ export function startReconciler({
       holdingLock = false;
       log("reconciler lock failed", { name: error instanceof Error ? error.name : "unknown" });
     } finally {
+      stopHeartbeat();
+      await waitForRefresh(refreshInFlight);
       if (!stopped) {
         timer = setTimeout(() => {
           inFlight = tick();

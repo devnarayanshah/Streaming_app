@@ -34,16 +34,23 @@ const mediaPathSchema = z
 const mediaPathsResponseSchema = z
   .object({
     items: z.array(mediaPathSchema),
+    pageCount: z.number().int().nonnegative().optional(),
   })
   .loose();
 
-export function parseMediaPathsResponse(value: unknown): MediaPathState[] {
-  const parsed = mediaPathsResponseSchema.parse(value);
-  return parsed.items.map((item) => ({
+function toMediaPathState(
+  item: z.infer<typeof mediaPathSchema>,
+): MediaPathState {
+  return {
     name: item.name,
     ready: item.available ?? item.ready ?? item.online ?? false,
     inboundBytes: item.inboundBytes ?? item.bytesReceived ?? null,
-  }));
+  };
+}
+
+export function parseMediaPathsResponse(value: unknown): MediaPathState[] {
+  const parsed = mediaPathsResponseSchema.parse(value);
+  return parsed.items.map(toMediaPathState);
 }
 
 const connectionSchema = z
@@ -65,7 +72,9 @@ type MediaConnection = z.infer<typeof connectionSchema>;
 type PublishProtocol = "rtmp" | "srt";
 
 const CONNECTIONS_PAGE_SIZE = 1000;
+const PATHS_PAGE_SIZE = 1000;
 const MAX_CONNECTION_PAGES = 100;
+const MAX_PATH_PAGES = 100;
 const API_TIMEOUT_MS = 3000;
 
 export function createMediaApi(
@@ -129,11 +138,32 @@ export function createMediaApi(
 
   return {
     async listPaths() {
-      const response = await request(`${baseUrl}/v3/paths/list?itemsPerPage=1000`);
-      if (!response.ok) {
-        throw new Error(`MediaMTX API returned ${response.status}`);
+      const paths: MediaPathState[] = [];
+      for (let page = 0; page < MAX_PATH_PAGES; page += 1) {
+        const response = await request(
+          `${baseUrl}/v3/paths/list?page=${page}&itemsPerPage=${PATHS_PAGE_SIZE}`,
+        );
+        if (!response.ok) {
+          throw new Error(`MediaMTX API returned ${response.status}`);
+        }
+
+        let parsed: z.infer<typeof mediaPathsResponseSchema>;
+        try {
+          parsed = mediaPathsResponseSchema.parse(await response.json());
+        } catch {
+          // Never echo response content: path names include the stream key.
+          throw new Error("MediaMTX API returned invalid response");
+        }
+
+        paths.push(...parsed.items.map(toMediaPathState));
+        if (parsed.pageCount !== undefined) {
+          if (page + 1 >= parsed.pageCount) return paths;
+        } else if (parsed.items.length < PATHS_PAGE_SIZE) {
+          return paths;
+        }
       }
-      return parseMediaPathsResponse(await response.json());
+
+      throw new Error("MediaMTX API pagination limit exceeded");
     },
 
     async kickPublishers(mediaPath: string) {

@@ -120,20 +120,32 @@ export async function startSessionForChannel(
           inArray(streamSessions.status, ACTIVE_SESSION_STATUSES),
         ),
       )
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (existing) {
       if (
         existing.status === "ending" &&
+        existing.endingAt &&
         isReconnectAllowed(existing.endingAt, now, reconnectGraceMs)
       ) {
+        // The row lock serializes this grace-window refresh with signed
+        // lifecycle events and reconciler finalization. The expected-state
+        // predicate ensures a resumed publisher never appends an endingAt to
+        // a session another transaction already resumed or finalized.
         const [resumed] = await tx
           .update(streamSessions)
           .set({ endingAt: now })
-          .where(eq(streamSessions.id, existing.id))
+          .where(
+            and(
+              eq(streamSessions.id, existing.id),
+              eq(streamSessions.status, "ending"),
+              eq(streamSessions.endingAt, existing.endingAt),
+            ),
+          )
           .returning();
         if (!resumed) {
-          throw new Error("failed to resume stream session");
+          return { ok: false, reason: "duplicate" };
         }
         return { ok: true, session: resumed, stream, resumed: true };
       }

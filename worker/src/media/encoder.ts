@@ -203,6 +203,7 @@ export type EncoderSupervisorDeps = {
   sweeper: { ensureDiskSpace(): Promise<{ ok: boolean; freeBytes: number }> };
   runFfmpeg?: typeof runFfmpegProcess;
   stopTimeoutMs?: number;
+  now?: () => number;
 };
 
 type ExecuteRunOutcome =
@@ -227,7 +228,15 @@ export async function superviseEncoding(
   let maxRun = runs.reduce((highest, run) => Math.max(highest, run.run), 0);
   let failures = 0;
   let lastPublishedRun: number | null = null;
+  let lastBindingRefreshAt = 0;
   let runCount = 0;
+  const now = deps.now ?? Date.now;
+  // Refresh the output binding well before its TTL expires so a long-running
+  // session does not lose the worker output binding in Redis.
+  const outputRefreshIntervalMs = Math.max(
+    1000,
+    Math.floor((config.outputTtlSeconds * 1000) / 3),
+  );
 
   const executeRun = async (run: number): Promise<ExecuteRunOutcome> => {
     const runPath = join(sessionDir(config.hlsRoot, sessionId), String(run));
@@ -318,12 +327,53 @@ export async function superviseEncoding(
 
       lastPublishedSignature = signature;
       lastPublishedRun = run;
+      lastBindingRefreshAt = now();
       logger.info("master playlist published", {
         sessionId,
         attempt,
         run,
         variants: [...readySet].sort((a, b) => a - b),
       });
+    };
+
+    const refreshOutputBinding = async (): Promise<void> => {
+      const runToKeep = lastPublishedRun;
+      if (runToKeep === null) return;
+      const checkedAt = now();
+      if (checkedAt - lastBindingRefreshAt < outputRefreshIntervalMs) return;
+      // Rate-limit attempts (including skipped renewals) to the refresh
+      // interval so a transient API/Redis problem does not hammer per tick.
+      lastBindingRefreshAt = checkedAt;
+
+      const fresh = await leaseKeeper.ensureFreshForPublish();
+      if (!fresh || pollStop.signal.aborted || control.signal.aborted) return;
+
+      try {
+        const bound = await publishOutputBinding(deps.redis, {
+          sessionId,
+          run: runToKeep,
+          attempt,
+          workerId: lease.workerId,
+          fence: lease.fence,
+          ttlSeconds: config.outputTtlSeconds,
+        });
+        if (!bound) {
+          logger.warn("output binding refresh rejected; worker no longer owns lease", {
+            sessionId,
+            attempt,
+            run: runToKeep,
+            fence: lease.fence,
+          });
+          control.abort("lease_lost");
+        }
+      } catch (error) {
+        logger.warn("output binding refresh failed; will retry", {
+          sessionId,
+          attempt,
+          run: runToKeep,
+          errorName: error instanceof Error ? error.name : "unknown",
+        });
+      }
     };
 
     const pollPromise = (async () => {
@@ -377,6 +427,8 @@ export async function superviseEncoding(
             needsRefresh = true;
           }
         }
+
+        await refreshOutputBinding();
 
         try {
           await abortableDelay(config.playlistPollIntervalMs, pollStop.signal);

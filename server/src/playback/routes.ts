@@ -44,6 +44,12 @@ export function playbackRoutes({
       }
     }
 
-    return resolvePlayback(config.publicHlsBaseUrl, found.session, { workerOutput });
+    return resolvePlayback(config.publicHlsBaseUrl, found.session, {
+      workerOutput,
+      signing: {
+        secret: config.playbackTokenSecret,
+        ttlMs: config.playbackTokenTtlMs,
+      },
+    });
   });
 }

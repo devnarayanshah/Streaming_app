@@ -13,6 +13,7 @@ import type { MediaStore } from "../../src/media/store";
 const hookSecret = "hook-secret-".padEnd(32, "x");
 const eventSecret = "event-secret-".padEnd(32, "x");
 const workerSecret = "worker-secret-".padEnd(32, "x");
+const playbackSecret = "playback-secret-".padEnd(32, "x");
 const streamKey = `sk_live_${"a".repeat(32)}`;
 const mediaPath = `live/${streamKey}`;
 const eventId = "11111111-1111-4111-8111-111111111111";
@@ -25,6 +26,7 @@ const config = loadConfig({
   MEDIA_HOOK_SECRET: hookSecret,
   MEDIA_EVENT_SECRET: eventSecret,
   WORKER_HOOK_SECRET: workerSecret,
+  PLAYBACK_TOKEN_SECRET: playbackSecret,
 });
 
 const mediaStore: MediaStore = {

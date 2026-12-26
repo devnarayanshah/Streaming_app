@@ -431,6 +431,7 @@ function makeLeaseInspector(
     async inspect() {
       return { state: "absent", lastSeenAt: null };
     },
+    async deleteLease() {},
     ...overrides,
   };
 }
@@ -1240,5 +1241,84 @@ describe("reconcileOnce binding cleanup", () => {
       },
     ]);
     expect(JSON.stringify(logs)).not.toContain(mediaPath);
+  });
+
+  test("deletes the worker lease before bindings and retries on lease deletion failure", async () => {
+    const events: string[] = [];
+    const cleaned: string[] = [];
+    let leaseDeleteAttempts = 0;
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore({
+        async deleteSessionMediaPath() {
+          events.push("delete-media");
+        },
+      }),
+      mediaOutputStore: makeOutputStore({
+        async deleteSessionOutputPath() {
+          events.push("delete-output");
+        },
+      }),
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker(),
+      mediaApi: {
+        async listPaths() {
+          throw new Error("MediaMTX should not be called");
+        },
+      },
+      workerLeaseStore: makeLeaseInspector({
+        async deleteLease() {
+          events.push("delete-lease");
+          leaseDeleteAttempts += 1;
+          if (leaseDeleteAttempts === 1) {
+            throw new Error(`redis lease delete failed for ${mediaPath}`);
+          }
+        },
+      }),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return cleaned.length === 0 ? [{ id: sessionId }] : [];
+        },
+        async markSessionBindingsCleaned(_db, id) {
+          events.push("mark-cleaned");
+          cleaned.push(id);
+        },
+      },
+    };
+
+    const first = await reconcileOnce(deps);
+    expect(first.cleanedBindings).toBe(0);
+    expect(cleaned).toEqual([]);
+    expect(events.slice(0, 3)).toEqual([
+      "delete-lease",
+      "delete-media",
+      "delete-output",
+    ]);
+    expect(logs).toEqual([
+      {
+        message: "failed to delete worker lease",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+
+    const second = await reconcileOnce(deps);
+    expect(second.cleanedBindings).toBe(1);
+    expect(cleaned).toEqual([sessionId]);
+    expect(leaseDeleteAttempts).toBe(2);
+    expect(events.slice(3)).toEqual([
+      "delete-lease",
+      "delete-media",
+      "delete-output",
+      "mark-cleaned",
+    ]);
   });
 });

@@ -63,9 +63,84 @@ describe("createMediaApi", () => {
     }) as unknown as typeof fetch);
 
     const paths = await api.listPaths();
-    expect(requestedUrl).toBe("http://media:9997/v3/paths/list?itemsPerPage=1000");
+    expect(requestedUrl).toBe(
+      "http://media:9997/v3/paths/list?page=0&itemsPerPage=1000",
+    );
     expect(requestedSignal).toBeInstanceOf(AbortSignal);
     expect(paths).toEqual([{ name: "live/a", ready: true, inboundBytes: 42 }]);
+  });
+
+  test("paginates through all path pages reported by pageCount", async () => {
+    const urls: string[] = [];
+    const api = createMediaApi("http://media:9997", (async (
+      input: string | URL | Request,
+    ) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("page=0&")) {
+        return jsonResponse({
+          pageCount: 2,
+          items: [{ name: "live/a", available: true, inboundBytes: 10 }],
+        });
+      }
+      return jsonResponse({
+        pageCount: 2,
+        items: [{ name: "live/b", available: false, bytesReceived: 20 }],
+      });
+    }) as unknown as typeof fetch);
+
+    const paths = await api.listPaths();
+    expect(urls).toEqual([
+      "http://media:9997/v3/paths/list?page=0&itemsPerPage=1000",
+      "http://media:9997/v3/paths/list?page=1&itemsPerPage=1000",
+    ]);
+    expect(paths).toEqual([
+      { name: "live/a", ready: true, inboundBytes: 10 },
+      { name: "live/b", ready: false, inboundBytes: 20 },
+    ]);
+  });
+
+  test("falls back to a short page when pageCount is omitted", async () => {
+    const urls: string[] = [];
+    const api = createMediaApi("http://media:9997", (async (
+      input: string | URL | Request,
+    ) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("page=0&")) {
+        return jsonResponse({
+          items: Array.from({ length: 1000 }, (_, index) => ({
+            name: `live/p${index}`,
+            available: true,
+          })),
+        });
+      }
+      return jsonResponse({
+        items: [{ name: "live/last", available: true }],
+      });
+    }) as unknown as typeof fetch);
+
+    const paths = await api.listPaths();
+    expect(urls).toHaveLength(2);
+    expect(paths).toHaveLength(1001);
+    expect(paths[1000]).toEqual({
+      name: "live/last",
+      ready: true,
+      inboundBytes: null,
+    });
+  });
+
+  test("stops at the pagination limit instead of looping forever", async () => {
+    let calls = 0;
+    const api = createMediaApi("http://media:9997", (async () => {
+      calls += 1;
+      return jsonResponse({ pageCount: 1000, items: [] });
+    }) as unknown as typeof fetch);
+
+    await expect(api.listPaths()).rejects.toThrow(
+      "MediaMTX API pagination limit exceeded",
+    );
+    expect(calls).toBe(100);
   });
 
   test("throws when MediaMTX returns an error", async () => {
@@ -73,6 +148,34 @@ describe("createMediaApi", () => {
       return new Response("nope", { status: 500 });
     }) as unknown as typeof fetch);
     await expect(api.listPaths()).rejects.toThrow("MediaMTX API returned 500");
+  });
+
+  test("rejects malformed path responses without echoing paths or keys", async () => {
+    const streamKey = `sk_live_${"b".repeat(32)}`;
+    const mediaPath = `live/${streamKey}`;
+    const bodies = [
+      JSON.stringify({ items: [{ name: mediaPath, inboundBytes: "bad" }] }),
+      `not json ${mediaPath}`,
+    ];
+
+    for (const body of bodies) {
+      const api = createMediaApi("http://media:9997", (async () => {
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch);
+
+      let message = "";
+      try {
+        await api.listPaths();
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).toBe("MediaMTX API returned invalid response");
+      expect(message).not.toContain(streamKey);
+      expect(message).not.toContain(mediaPath);
+    }
   });
 });
 

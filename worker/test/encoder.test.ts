@@ -423,6 +423,210 @@ describe("superviseEncoding", () => {
     }
   });
 
+  test("refreshes the output binding TTL periodically during a live run", async () => {
+    const root = await makeTempDir();
+    let clock = 1_000_000;
+    let promise: Promise<Awaited<ReturnType<typeof superviseEncoding>>> | null = null;
+    const { deps, control, log } = await baseDeps({ root });
+    try {
+      deps.now = () => clock;
+      deps.config = { ...deps.config, outputTtlSeconds: 60 };
+      const evalCalls: unknown[][] = [];
+      deps.redis = redisStub(async (...args) => {
+        evalCalls.push(args);
+        return 1;
+      });
+      deps.runFfmpeg = async (options) => {
+        await writeVariantOutput(runPathFromArgs(options.args), [0, 1, 2]);
+        return waitForAbort(options.signal);
+      };
+
+      promise = superviseEncoding(deps);
+      await waitFor(() =>
+        log.entries.some((entry) => entry.message === "master playlist published"),
+      );
+      expect(evalCalls).toHaveLength(1);
+
+      clock += 20_000;
+      await waitFor(() => evalCalls.length >= 2);
+      const refresh = evalCalls[1]!;
+      expect(refresh[2]).toBe(`worker:lease:${sessionId}`);
+      expect(refresh[3]).toBe(`hls:output:${sessionId}`);
+      expect(refresh[4]).toBe("worker-a");
+      expect(refresh[5]).toBe("1");
+      expect(refresh[6]).toBe("5");
+      expect(refresh[7]).toBe(`worker/${sessionId}/1`);
+      expect(refresh[8]).toBe("60");
+
+      control.abort("session_ended");
+      expect(await promise).toEqual({
+        kind: "aborted",
+        reason: "session_ended",
+        runs: 1,
+        lastPublishedRun: 1,
+      });
+    } finally {
+      control.abort("shutdown");
+      await promise?.catch(() => {});
+      await cleanupTempDir(root);
+    }
+  });
+
+  test("refreshes the previous run binding while a restarted run has not published", async () => {
+    const root = await makeTempDir();
+    let clock = 1_000_000;
+    let promise: Promise<Awaited<ReturnType<typeof superviseEncoding>>> | null = null;
+    const { deps, control, log } = await baseDeps({ root });
+    try {
+      deps.now = () => clock;
+      deps.config = {
+        ...deps.config,
+        outputTtlSeconds: 60,
+        encoderRestartBackoffMs: 1,
+        encoderRestartMaxBackoffMs: 1,
+      };
+      const evalCalls: unknown[][] = [];
+      deps.redis = redisStub(async (...args) => {
+        evalCalls.push(args);
+        return 1;
+      });
+      let calls = 0;
+      deps.runFfmpeg = async (options) => {
+        calls += 1;
+        if (calls === 1) {
+          await writeVariantOutput(runPathFromArgs(options.args), [0, 1, 2]);
+          await waitFor(() =>
+            log.entries.some((entry) => entry.message === "master playlist published"),
+          );
+          throw new EncoderProcessError("ffmpeg_exit", "FFmpeg exited with an error", {
+            exitCode: 1,
+          });
+        }
+        return waitForAbort(options.signal);
+      };
+
+      promise = superviseEncoding(deps);
+      await waitFor(() =>
+        log.entries.some(
+          (entry) => entry.message === "encoder run starting" && entry.meta.run === 2,
+        ),
+      );
+      expect(evalCalls).toHaveLength(1);
+
+      clock += 20_000;
+      await waitFor(() => evalCalls.length >= 2);
+      expect(evalCalls[1]![7]).toBe(`worker/${sessionId}/1`);
+      expect(evalCalls[1]![8]).toBe("60");
+
+      control.abort("session_ended");
+      expect(await promise).toEqual({
+        kind: "aborted",
+        reason: "session_ended",
+        runs: 2,
+        lastPublishedRun: 1,
+      });
+    } finally {
+      control.abort("shutdown");
+      await promise?.catch(() => {});
+      await cleanupTempDir(root);
+    }
+  });
+
+  test("aborts with lease_lost when a periodic binding refresh is rejected", async () => {
+    const root = await makeTempDir();
+    let clock = 1_000_000;
+    let promise: Promise<Awaited<ReturnType<typeof superviseEncoding>>> | null = null;
+    const { deps, control, log } = await baseDeps({ root });
+    try {
+      deps.now = () => clock;
+      deps.config = { ...deps.config, outputTtlSeconds: 60 };
+      let evalCalls = 0;
+      deps.redis = redisStub(async () => {
+        evalCalls += 1;
+        return evalCalls === 1 ? 1 : 0;
+      });
+      deps.runFfmpeg = async (options) => {
+        await writeVariantOutput(runPathFromArgs(options.args), [0, 1, 2]);
+        return waitForAbort(options.signal);
+      };
+
+      promise = superviseEncoding(deps);
+      await waitFor(() =>
+        log.entries.some((entry) => entry.message === "master playlist published"),
+      );
+      clock += 20_000;
+      await waitFor(() => control.signal.aborted);
+      expect(control.reason).toBe("lease_lost");
+      expect(evalCalls).toBe(2);
+      expect(await promise).toEqual({
+        kind: "aborted",
+        reason: "lease_lost",
+        runs: 1,
+        lastPublishedRun: 1,
+      });
+    } finally {
+      control.abort("shutdown");
+      await promise?.catch(() => {});
+      await cleanupTempDir(root);
+    }
+  });
+
+  test("logs and retries a transient output binding refresh failure", async () => {
+    const root = await makeTempDir();
+    let clock = 1_000_000;
+    let promise: Promise<Awaited<ReturnType<typeof superviseEncoding>>> | null = null;
+    const { deps, control, log } = await baseDeps({ root });
+    try {
+      deps.now = () => clock;
+      deps.config = { ...deps.config, outputTtlSeconds: 60 };
+      let evalCalls = 0;
+      deps.redis = redisStub(async () => {
+        evalCalls += 1;
+        if (evalCalls === 2) throw new Error("redis temporarily unavailable");
+        return 1;
+      });
+      deps.runFfmpeg = async (options) => {
+        await writeVariantOutput(runPathFromArgs(options.args), [0, 1, 2]);
+        return waitForAbort(options.signal);
+      };
+
+      promise = superviseEncoding(deps);
+      await waitFor(() =>
+        log.entries.some((entry) => entry.message === "master playlist published"),
+      );
+      clock += 20_000;
+      await waitFor(() =>
+        log.entries.some(
+          (entry) => entry.message === "output binding refresh failed; will retry",
+        ),
+      );
+      const warning = log.entries.find(
+        (entry) => entry.message === "output binding refresh failed; will retry",
+      )!;
+      expect(warning.meta.run).toBe(1);
+      expect(warning.meta.errorName).toBe("Error");
+      expect(JSON.stringify(warning.meta)).not.toContain(
+        "redis temporarily unavailable",
+      );
+      expect(evalCalls).toBe(2);
+      expect(control.signal.aborted).toBe(false);
+
+      clock += 20_000;
+      await waitFor(() => evalCalls >= 3);
+      control.abort("session_ended");
+      expect(await promise).toEqual({
+        kind: "aborted",
+        reason: "session_ended",
+        runs: 1,
+        lastPublishedRun: 1,
+      });
+    } finally {
+      control.abort("shutdown");
+      await promise?.catch(() => {});
+      await cleanupTempDir(root);
+    }
+  });
+
   test("fails without starting a run when the worker run limit is reached", async () => {
     const root = await makeTempDir();
     try {

@@ -7,6 +7,7 @@ const base = {
   MEDIA_HOOK_SECRET: "a".repeat(32),
   MEDIA_EVENT_SECRET: "e".repeat(32),
   WORKER_HOOK_SECRET: "w".repeat(32),
+  PLAYBACK_TOKEN_SECRET: "p".repeat(32),
 };
 
 describe("loadConfig", () => {
@@ -18,6 +19,8 @@ describe("loadConfig", () => {
     expect(config.publicIngest.rtmp).toBe("rtmp://localhost:1935");
     expect(config.publicIngest.srt).toBe("srt://localhost:8890");
     expect(config.publicHlsBaseUrl).toBe("http://localhost:8080/hls");
+    expect(config.playbackTokenSecret).toBe("p".repeat(32));
+    expect(config.playbackTokenTtlMs).toBe(120_000);
     expect(config.corsOrigins).toEqual(["http://localhost:3000"]);
     expect(config.mediaEventSecret).toBe("e".repeat(32));
     expect(config.mediaEventReplayWindowMs).toBe(60_000);
@@ -32,6 +35,10 @@ describe("loadConfig", () => {
     expect(config.workerLeaseTtlMs).toBe(15_000);
     expect(config.workerLeaseGraceMs).toBe(30_000);
     expect(config.workerHookSecret).toBe("w".repeat(32));
+    expect(config.runRetentionCleanup).toBe(true);
+    expect(config.retentionCleanupIntervalMs).toBe(3_600_000);
+    expect(config.webhookEventRetentionMs).toBe(2_592_000_000);
+    expect(config.outboxRetentionMs).toBe(604_800_000);
   });
 
   test("requires postgres, redis, and strong hook secrets", () => {
@@ -51,6 +58,12 @@ describe("loadConfig", () => {
     );
     expect(() => loadConfig({ ...base, WORKER_HOOK_SECRET: "short" })).toThrow(
       "WORKER_HOOK_SECRET",
+    );
+    expect(() => loadConfig({ ...base, PLAYBACK_TOKEN_SECRET: undefined })).toThrow(
+      "PLAYBACK_TOKEN_SECRET",
+    );
+    expect(() => loadConfig({ ...base, PLAYBACK_TOKEN_SECRET: "short" })).toThrow(
+      "PLAYBACK_TOKEN_SECRET",
     );
   });
 
@@ -104,6 +117,33 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, WORKER_LEASE_GRACE_MS: "301000" })).toThrow(
       "WORKER_LEASE_GRACE_MS",
     );
+    expect(() => loadConfig({ ...base, RUN_RETENTION_CLEANUP: "maybe" })).toThrow(
+      "RUN_RETENTION_CLEANUP",
+    );
+    expect(() => loadConfig({ ...base, RETENTION_CLEANUP_INTERVAL_MS: "999" })).toThrow(
+      "RETENTION_CLEANUP_INTERVAL_MS",
+    );
+    expect(() => loadConfig({ ...base, RETENTION_CLEANUP_INTERVAL_MS: "86400001" })).toThrow(
+      "RETENTION_CLEANUP_INTERVAL_MS",
+    );
+    expect(() => loadConfig({ ...base, WEBHOOK_EVENT_RETENTION_MS: "59999" })).toThrow(
+      "WEBHOOK_EVENT_RETENTION_MS",
+    );
+    expect(() => loadConfig({ ...base, WEBHOOK_EVENT_RETENTION_MS: "31536000001" })).toThrow(
+      "WEBHOOK_EVENT_RETENTION_MS",
+    );
+    expect(() => loadConfig({ ...base, OUTBOX_RETENTION_MS: "59999" })).toThrow(
+      "OUTBOX_RETENTION_MS",
+    );
+    expect(() => loadConfig({ ...base, OUTBOX_RETENTION_MS: "31536000001" })).toThrow(
+      "OUTBOX_RETENTION_MS",
+    );
+    expect(() => loadConfig({ ...base, PLAYBACK_TOKEN_TTL_MS: "9999" })).toThrow(
+      "PLAYBACK_TOKEN_TTL_MS",
+    );
+    expect(() => loadConfig({ ...base, PLAYBACK_TOKEN_TTL_MS: "3600001" })).toThrow(
+      "PLAYBACK_TOKEN_TTL_MS",
+    );
   });
 
   test("normalizes URLs and CSV origins", () => {
@@ -120,6 +160,11 @@ describe("loadConfig", () => {
       RUN_OUTBOX_DISPATCHER: "false",
       WORKER_LEASE_TTL_MS: "30000",
       WORKER_LEASE_GRACE_MS: "45000",
+      RUN_RETENTION_CLEANUP: "false",
+      RETENTION_CLEANUP_INTERVAL_MS: "7200000",
+      WEBHOOK_EVENT_RETENTION_MS: "86400000",
+      OUTBOX_RETENTION_MS: "3600000",
+      PLAYBACK_TOKEN_TTL_MS: "300000",
     });
     expect(config.corsOrigins).toEqual(["https://a.example", "https://b.example"]);
     expect(config.publicIngest.rtmp).toBe("rtmp://ingest.example:1935");
@@ -132,5 +177,10 @@ describe("loadConfig", () => {
     expect(config.runOutboxDispatcher).toBe(false);
     expect(config.workerLeaseTtlMs).toBe(30_000);
     expect(config.workerLeaseGraceMs).toBe(45_000);
+    expect(config.runRetentionCleanup).toBe(false);
+    expect(config.retentionCleanupIntervalMs).toBe(7_200_000);
+    expect(config.webhookEventRetentionMs).toBe(86_400_000);
+    expect(config.outboxRetentionMs).toBe(3_600_000);
+    expect(config.playbackTokenTtlMs).toBe(300_000);
   });
 });

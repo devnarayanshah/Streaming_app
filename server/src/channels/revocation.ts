@@ -65,6 +65,7 @@ export async function changeChannelStreamKey({
   action,
   mediaStore,
   mediaOutputStore,
+  workerLeaseStore,
   publisherKicker,
   now = () => new Date(),
   log = () => {},
@@ -75,6 +76,7 @@ export async function changeChannelStreamKey({
   action: StreamKeyAction;
   mediaStore: Pick<MediaStore, "getSessionMediaPath" | "deleteSessionMediaPath">;
   mediaOutputStore?: Pick<MediaOutputStore, "deleteSessionOutputPath">;
+  workerLeaseStore?: { deleteLease(sessionId: string): Promise<void> };
   publisherKicker: MediaPublisherKicker;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
@@ -167,6 +169,21 @@ export async function changeChannelStreamKey({
   const cleanupAt = now();
   for (const sessionId of candidateSessionIds) {
     let cleaned = true;
+
+    // Drop worker ownership before deleting bindings so an in-flight binding
+    // publish/refresh CAS cannot recreate them after cleanup.
+    if (workerLeaseStore) {
+      try {
+        await workerLeaseStore.deleteLease(sessionId);
+      } catch (error) {
+        cleaned = false;
+        log("failed to delete worker lease for changed stream key", {
+          channelId,
+          sessionId,
+          name: errorName(error),
+        });
+      }
+    }
 
     try {
       await mediaStore.deleteSessionMediaPath(sessionId);

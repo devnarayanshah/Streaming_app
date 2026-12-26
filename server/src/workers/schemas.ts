@@ -22,5 +22,24 @@ export const leaseTokenBodySchema = z
   })
   .strict();
 
+// Bounded failure codes the worker may persist on `stream_sessions.error`.
+// Keep arbitrary diagnostics in worker logs instead of session state.
+export const workerDegradeReasonSchema = z.enum([
+  "preflight_rejected",
+  "probe_failed",
+  "transcoder_failed",
+]);
+
+export const workerStatusBodySchema = z
+  .object({
+    ...sessionAttemptFields,
+    fence: z.number().int().min(1),
+    status: z.literal("degraded"),
+    reason: workerDegradeReasonSchema,
+  })
+  .strict();
+
 export type AcquireLeaseBody = z.infer<typeof acquireLeaseBodySchema>;
 export type LeaseTokenBody = z.infer<typeof leaseTokenBodySchema>;
+export type WorkerDegradeReason = z.infer<typeof workerDegradeReasonSchema>;
+export type WorkerStatusBody = z.infer<typeof workerStatusBodySchema>;

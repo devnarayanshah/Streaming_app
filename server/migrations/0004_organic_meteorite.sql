@@ -1,0 +1,1 @@
+ALTER TABLE "stream_sessions" ADD COLUMN "last_event_at" timestamp with time zone;

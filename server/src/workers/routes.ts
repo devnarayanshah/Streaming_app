@@ -1,21 +1,15 @@
 import { Elysia } from "elysia";
 import type { Config } from "../config/env";
 import { errorBody } from "../http/errors";
+import { requestRemoteAddress } from "../http/peer";
 import { parseInput } from "../http/validation";
 import { authorizeWorkerRequest } from "./auth";
-import { acquireLeaseBodySchema, leaseTokenBodySchema } from "./schemas";
+import {
+  acquireLeaseBodySchema,
+  leaseTokenBodySchema,
+  workerStatusBodySchema,
+} from "./schemas";
 import type { WorkerLeaseService } from "./service";
-
-type RequestIpServer = {
-  requestIP?: (request: Request) => { address?: string } | null;
-};
-
-function workerRemoteAddress(server: unknown, request: Request): string | null | undefined {
-  if (!server) return undefined;
-  const ipServer = server as RequestIpServer;
-  const address = ipServer.requestIP?.(request)?.address;
-  return address ?? null;
-}
 
 export function workerRoutes({
   config,
@@ -27,7 +21,7 @@ export function workerRoutes({
   function authorize(request: Request, server: unknown): boolean {
     return authorizeWorkerRequest({
       secret: request.headers.get("x-worker-secret"),
-      remoteAddress: workerRemoteAddress(server, request),
+      remoteAddress: requestRemoteAddress(server, request),
       expectedSecret: config.workerHookSecret,
     });
   }
@@ -100,6 +94,29 @@ export function workerRoutes({
           name: error instanceof Error ? error.name : "unknown",
         });
         return status(503, errorBody("lease_unavailable", "Worker lease unavailable"));
+      }
+    })
+    .post("/internal/workers/status", async ({ request, body, status, server }) => {
+      if (!authorize(request, server)) {
+        return status(403, errorBody("forbidden", "Forbidden"));
+      }
+
+      const parsed = parseInput(workerStatusBodySchema, body);
+      if (!parsed.ok) {
+        return status(400, parsed.body);
+      }
+
+      try {
+        const result = await service.reportDegraded(parsed.value);
+        if (!result.ok) {
+          return status(result.status, errorBody(result.code, result.message));
+        }
+        return { ok: true };
+      } catch (error) {
+        console.error("worker status report failed", {
+          name: error instanceof Error ? error.name : "unknown",
+        });
+        return status(503, errorBody("status_unavailable", "Worker status unavailable"));
       }
     });
 }

@@ -122,15 +122,20 @@ export type AuthDecision =
       message: string;
     };
 
+export type ActivePublishKey = {
+  keyId: string;
+  channelId: string;
+};
+
+export type BindMediaPathResult = "bound" | "inactive";
+
 export type PublishDeps = {
-  findChannelIdByKeyHash: (keyHash: string) => Promise<string | null>;
-  startSession: (
-    channelId: string,
-  ) => Promise<
+  findActiveKeyByHash: (keyHash: string) => Promise<ActivePublishKey | null>;
+  startSession: (input: { channelId: string; keyId: string }) => Promise<
     | { ok: true; sessionId: string; resumed?: boolean }
-    | { ok: false; reason: "duplicate" | "channel_missing" }
+    | { ok: false; reason: "duplicate" | "channel_missing" | "key_revoked" }
   >;
-  bindMediaPath: (sessionId: string, mediaPath: string) => Promise<void>;
+  bindMediaPath: (sessionId: string, mediaPath: string) => Promise<BindMediaPathResult>;
   abortSession: (sessionId: string, error: string) => Promise<void>;
 };
 
@@ -143,12 +148,12 @@ export async function authorizePublish(
     return { ok: false, status: 401, code: "invalid_stream_key", message: "Invalid stream key" };
   }
 
-  const channelId = await deps.findChannelIdByKeyHash(hashStreamKey(streamKey));
-  if (!channelId) {
+  const activeKey = await deps.findActiveKeyByHash(hashStreamKey(streamKey));
+  if (!activeKey) {
     return { ok: false, status: 401, code: "invalid_stream_key", message: "Invalid stream key" };
   }
 
-  const started = await deps.startSession(channelId);
+  const started = await deps.startSession(activeKey);
   if (!started.ok) {
     if (started.reason === "duplicate") {
       return {
@@ -161,8 +166,9 @@ export async function authorizePublish(
     return { ok: false, status: 401, code: "invalid_stream_key", message: "Invalid stream key" };
   }
 
+  let bindResult: BindMediaPathResult;
   try {
-    await deps.bindMediaPath(started.sessionId, auth.path);
+    bindResult = await deps.bindMediaPath(started.sessionId, auth.path);
   } catch {
     // A brand-new session has no usable binding and must not stay active. A
     // resumed ending session is left to expire/finalize naturally if Redis is
@@ -176,6 +182,13 @@ export async function authorizePublish(
       code: "media_store_unavailable",
       message: "Playback binding unavailable",
     };
+  }
+
+  if (bindResult === "inactive") {
+    // The session was ended while its binding was being stored (for example,
+    // a concurrent key rotation). The caller cleaned up the binding; reject
+    // the publisher instead of allowing it to start.
+    return { ok: false, status: 401, code: "invalid_stream_key", message: "Invalid stream key" };
   }
 
   return { ok: true };

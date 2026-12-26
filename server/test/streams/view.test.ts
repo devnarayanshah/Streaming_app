@@ -23,6 +23,7 @@ const session: typeof streamSessions.$inferSelect = {
   viewerPeak: null,
   startedAt: new Date("2026-01-01T00:01:00.000Z"),
   endingAt: null,
+  lastEventAt: null,
   endedAt: null,
   bindingsDeletedAt: null,
 };

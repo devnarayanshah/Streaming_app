@@ -51,7 +51,10 @@ const sourceInfo: SourceInfo = {
   durationSeconds: null,
 };
 
-type ApiFake = Pick<WorkerApiClient, "acquire" | "heartbeat" | "release"> & {
+type ApiFake = Pick<
+  WorkerApiClient,
+  "acquire" | "heartbeat" | "release" | "reportDegraded"
+> & {
   calls: Array<{ method: string; args: unknown }>;
 };
 
@@ -59,6 +62,7 @@ function makeApi(overrides: {
   acquire?: WorkerApiClient["acquire"];
   heartbeat?: WorkerApiClient["heartbeat"];
   release?: WorkerApiClient["release"];
+  reportDegraded?: WorkerApiClient["reportDegraded"];
 } = {}): ApiFake {
   const calls: Array<{ method: string; args: unknown }> = [];
   return {
@@ -84,6 +88,12 @@ function makeApi(overrides: {
     release: async (token) => {
       calls.push({ method: "release", args: token });
       return overrides.release ? overrides.release(token) : { kind: "ok" };
+    },
+    reportDegraded: async (token, reason) => {
+      calls.push({ method: "reportDegraded", args: { token, reason } });
+      return overrides.reportDegraded
+        ? overrides.reportDegraded(token, reason)
+        : { kind: "ok" };
     },
   };
 }
@@ -278,18 +288,22 @@ describe("createJobProcessor", () => {
     const cases: Array<{
       error: Error;
       expected: { action: "ack" } | { action: "pending"; reason: string };
+      reportReason?: "preflight_rejected" | "probe_failed";
     }> = [
       {
         error: new PreflightError("audio_only_unsupported", "no video"),
         expected: { action: "ack" },
+        reportReason: "preflight_rejected",
       },
       {
         error: new ProbeProcessError("probe_spawn_failed", "spawn failed"),
         expected: { action: "ack" },
+        reportReason: "probe_failed",
       },
       {
         error: new ProbeProcessError("probe_invalid_output", "bad json"),
         expected: { action: "ack" },
+        reportReason: "probe_failed",
       },
       {
         error: new ProbeProcessError("probe_failed", "failed", "diagnostic"),
@@ -314,9 +328,28 @@ describe("createJobProcessor", () => {
       const outcome = await process(makeJob(), new JobControl());
       expect(outcome).toEqual(scenario.expected);
       expect(superviseCalls).toHaveLength(0);
-      expect(
-        api.calls.filter((call) => call.method === "release"),
-      ).toHaveLength(1);
+      const reportCalls = api.calls.filter(
+        (call) => call.method === "reportDegraded",
+      );
+      const releaseCalls = api.calls.filter((call) => call.method === "release");
+      expect(releaseCalls).toHaveLength(1);
+      if (scenario.reportReason) {
+        expect(reportCalls).toHaveLength(1);
+        expect(reportCalls[0]?.args).toEqual({
+          token: {
+            sessionId,
+            attempt: 2,
+            workerId: "worker-test",
+            fence: 11,
+          },
+          reason: scenario.reportReason,
+        });
+        expect(api.calls.indexOf(reportCalls[0]!)).toBeLessThan(
+          api.calls.indexOf(releaseCalls[0]!),
+        );
+      } else {
+        expect(reportCalls).toHaveLength(0);
+      }
     }
   });
 
@@ -411,7 +444,23 @@ describe("createJobProcessor", () => {
           entry.message === "removed worker output binding after encoder failure",
       ),
     ).toBe(true);
-    expect(api.calls.some((call) => call.method === "release")).toBe(true);
+    const report = api.calls.find((call) => call.method === "reportDegraded");
+    expect(report?.args).toEqual({
+      token: {
+        sessionId,
+        attempt: 2,
+        workerId: "worker-test",
+        fence: 11,
+      },
+      reason: "transcoder_failed",
+    });
+    const release = api.calls.find((call) => call.method === "release");
+    expect(release).toBeDefined();
+    expect(api.calls.indexOf(report!)).toBeLessThan(api.calls.indexOf(release!));
+    expect(
+      log.entries.some((entry) => entry.message === "reported degraded worker session"),
+    ).toBe(true);
+    expect(JSON.stringify(log.entries)).not.toContain("stream_key");
   });
 
   test("acknowledges permanently failed encoder without a published run and logs failed cleanup", async () => {
@@ -465,6 +514,9 @@ describe("createJobProcessor", () => {
       action: "pending",
       reason: "shutdown",
     });
+    expect(
+      shutdown.api.calls.filter((call) => call.method === "reportDegraded"),
+    ).toHaveLength(0);
 
     for (const reason of ["session_ended", "lease_lost", "fatal"] as const) {
       const ended = makeHarness({
@@ -478,6 +530,9 @@ describe("createJobProcessor", () => {
       expect(await ended.process(makeJob(), new JobControl())).toEqual({
         action: "ack",
       });
+      expect(
+        ended.api.calls.filter((call) => call.method === "reportDegraded"),
+      ).toHaveLength(0);
     }
   });
 
@@ -503,6 +558,67 @@ describe("createJobProcessor", () => {
     });
     const outcome = await process(makeJob(), new JobControl());
     expect(outcome).toEqual({ action: "ack" });
+  });
+
+  test("does not report degradation when the job was stopped by lease loss or session end", async () => {
+    for (const reason of ["session_ended", "lease_lost"] as const) {
+      const control = new JobControl();
+      const harness = makeHarness({
+        superviseEncoder: async () => {
+          control.abort(reason);
+          return {
+            kind: "failed",
+            failures: 2,
+            maxRestarts: 1,
+            lastPublishedRun: 3,
+          };
+        },
+      });
+      expect(await harness.process(makeJob(), control)).toEqual({
+        action: "ack",
+      });
+      expect(
+        harness.api.calls.filter((call) => call.method === "reportDegraded"),
+      ).toHaveLength(0);
+    }
+  });
+
+  test("still acks and releases when the degradation report is rejected or unavailable", async () => {
+    for (const reportDegraded of [
+      async () => ({ kind: "lease_lost" as const }),
+      async () => ({
+        kind: "rejected" as const,
+        status: 409,
+        code: "session_not_active",
+      }),
+      async () => ({ kind: "transient" as const, reason: "http_503" }),
+      async () => {
+        throw new Error("network down");
+      },
+    ]) {
+      const reportApi = makeApi({ reportDegraded });
+      const { process, log } = makeHarness({
+        api: reportApi,
+        superviseEncoder: async () => ({
+          kind: "failed",
+          failures: 2,
+          maxRestarts: 1,
+          lastPublishedRun: null,
+        }),
+      });
+      expect(await process(makeJob(), new JobControl())).toEqual({
+        action: "ack",
+      });
+      expect(
+        reportApi.calls.some((call) => call.method === "reportDegraded"),
+      ).toBe(true);
+      expect(reportApi.calls.some((call) => call.method === "release")).toBe(true);
+      expect(
+        log.entries.some((entry) =>
+          entry.message.startsWith("worker status report"),
+        ),
+      ).toBe(true);
+    }
   });
 
   test("logs release failures and lost leases without changing the job outcome", async () => {

@@ -118,9 +118,12 @@ tested before the transcode ladder exists. Phase 2 switches playback to the
 worker ladder; never run both HLS outputs on one path.
 
 1. A channel owns a persistent stream key (hashed at rest, shown once,
-   rotatable). Phase 1 seeds a bootstrap channel/key with `bun run db:seed`;
-   auth comes later. A stream is the channel's broadcast metadata; a stream
-   session is one actual ingest run.
+   rotatable/revocable). Phase 1 seeds a bootstrap channel/key with
+   `bun run db:seed`; auth comes later. Rotating or revoking ends the channel's
+   active session in the same Postgres transaction (`offline`,
+   `error=stream_key_revoked`), then kicks matching MediaMTX RTMP/SRT
+   publishers and cleans the session's Redis bindings. A stream is the
+   channel's broadcast metadata; a stream session is one actual ingest run.
 2. OBS publishes to MediaMTX (`rtmp://.../live/<key>` or
    `srt://...?streamid=publish:live/<key>`). MediaMTX calls the API auth hook
    (`POST /internal/mediamtx/auth?secret=...`) for `action=publish`; reads,
@@ -128,24 +131,46 @@ worker ladder; never run both HLS outputs on one path.
    playback/pprof/ui are denied.
 3. On a valid key, the API creates a `stream_sessions` row in `ingesting`,
    rejects a second active session for the same channel, and stores
-   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL. If the
-   channel's active session is `ending` and its disconnect is still inside
+   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL. It passes the
+   active key ID into session creation and re-checks it under the channel-row
+   lock, serializing publish with rotation/revocation. After writing the Redis
+   binding it verifies the session is still active and removes the binding and
+   rejects with `401` if revocation won the race. If the channel's active
+   session is `ending` and its disconnect is still inside
    `RECONNECT_GRACE_MS`, the API resumes that same session instead of
    rejecting the reconnect; only brand-new sessions are aborted if the Redis
    binding cannot be stored. MediaMTX writes its built-in HLS files under
    `/hls/live/<key>/` on the node's local volume.
-4. Because MediaMTX 1.23's distroless image has no shell for `runOn*` hooks,
-   each API node runs a reconciler scoped to its `MEDIA_NODE_ID`. Under a
-   Redis compare-and-expire lease it polls MediaMTX `/v3/paths/list`, marks
-   ready sessions `live` (atomically inserting a `transcode.start` outbox row),
-   keeps failed paths in `ending` for the reconnect grace window, resumes
-   `ending -> live` if the path returns, and finalizes `offline` (or `errored`
-   if the path never became ready within the startup grace window) after the
-   grace expires. If MediaMTX is temporarily unreachable the reconciler leaves
-   active sessions alone and tries again next tick. Finalized sessions whose
+4. MediaMTX's custom image (`media/Dockerfile`, production stage) wraps the
+   pinned 1.23.0 `/mediamtx` binary in Alpine with `openssl`, BusyBox `wget`,
+   and `ship-event.sh`. Its path hooks map `runOnAvailable` -> `ready`,
+   `runOnUnavailable` -> `not_ready`, and `runOnOffline` -> `unpublish`; the
+   shipper creates a unique event ID, timestamps the payload, signs it with
+   HMAC-SHA256, and POSTs it to `POST /internal/hooks/ingest`. The API verifies
+   the HMAC over the exact raw body and timestamp replay window, deduplicates
+   the event ID in `webhook_events`, resolves the channel through the key hash
+   plus active session and verifies the Redis media binding matches the event
+   path, then transactionally moves `ingesting -> live` (inserting one
+   `transcode.start` outbox row on the first transition) or `live|degraded ->
+   ending`. `last_event_at` rejects stale/out-of-order events, and `ready`
+   inside the reconnect grace resumes `ending -> live` without another job.
+   The per-node reconciler remains as a safety net for missed hooks, startup
+   grace expiry, idle-publisher timeout, and finalization/binding cleanup:
+   under a Redis compare-and-expire lease it polls MediaMTX `/v3/paths/list`,
+   and if MediaMTX is temporarily unreachable it leaves active sessions alone
+   and tries again next tick. For ready `live`/`degraded` sessions it reads
+   path `inboundBytes` (falling back to deprecated `bytesReceived`) and updates
+   `ingest:progress:<sessionId>`; if the byte count is unchanged for
+   `INGEST_IDLE_TIMEOUT_MS`, it kicks matching RTMP/SRT publishers and only
+   then finalizes the session `errored` with `ingest_idle` (a kick exception
+   or non-zero failure count leaves the session active for retry next tick).
+   Missing byte counts or progress-store read errors are logged with bounded
+   metadata and never trigger idle finalization. Finalized sessions whose
    Redis media/output binding deletion failed are retried on later passes
    (marked with `bindings_deleted_at` only after both deletions succeed), even
-   when there are no active sessions or MediaMTX is unavailable.
+   when there are no active sessions or MediaMTX is unavailable; progress
+   state is cleared during cleanup, and a clear failure is logged without
+   blocking the cleanup marker.
 5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
    and publishes each job to the Redis Stream `stream:jobs` with a payload
    that includes IDs/attempt/ingest node but never the stream key. Transient
@@ -153,11 +178,13 @@ worker ladder; never run both HLS outputs on one path.
    attempts) via `next_attempt_at`; permanent `invalid_payload` failures and
    exhausted rows are dead-lettered via `failed_at` and skipped so they cannot
    block later jobs. Worker hooks
-   (`/internal/workers/lease|heartbeat|release`, shared secret +
+   (`/internal/workers/lease|heartbeat|release|status`, shared secret +
    private peer with strict IPv4/IPv6 parsing) guard per-session Redis leases
-   and fencing tokens; a worker
-   resolves the internal path from `hls:session:<sessionId>` and a fake worker
-   exercises the full job/lease/ACK loop.
+   and fencing tokens; a terminal preflight/probe/encoder failure verifies the
+   current lease fence without extending its TTL and conditionally marks the
+   session `degraded` with a bounded reason. A worker resolves the internal
+   path from `hls:session:<sessionId>` and a fake worker exercises the full
+   job/lease/ACK loop.
 6. The origin service (`origin/`) serves `/hls/<sessionId>/<file>` by reading
    the Redis mapping and then the shared HLS volume. The viewer URL is
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8`; it never contains the stream
@@ -175,19 +202,22 @@ worker ladder; never run both HLS outputs on one path.
 7. Once the API reports `live`, `/api/streams/:id/playback` returns that
    session-scoped URL. The player fetches playlists and segments from the
    origin/CDN with no API in the data path. On unpublish, MediaMTX drops the
-   path; the reconciler moves the live session to `ending` and keeps the Redis
-   mapping for the grace window. If the encoder does not reconnect, it marks
-   the session `offline` and deletes the Redis mapping, after which the origin
-   returns 404 for that session.
+   path and fires the signed `not_ready`/`unpublish` hooks (the reconciler
+   catches missed hooks); the API moves the live session to `ending`, sets
+   `ending_at`, and keeps the Redis mapping for the grace window. If the
+   encoder does not reconnect, the reconciler marks the session `offline` and
+   deletes the Redis mapping, after which the origin returns 404 for that
+   session.
 
-**Phase 2+ target** replaces MediaMTX's built-in HLS with the FFmpeg worker
-ladder and adds reliable event delivery:
+**Phase 2 target** replaces MediaMTX's built-in HLS with the FFmpeg worker
+ladder; signed event delivery is already implemented:
 
-1. A small event shipper wired to MediaMTX's ready/unready hooks adds an event
-   ID + HMAC/timestamp and calls the API (MediaMTX's raw hooks have no event
-   ID or retry queue). The API deduplicates events, moves lifecycle state, and
-   writes a transcode job to an outbox row in the same transaction; a
-   dispatcher pushes it to Redis Streams.
+1. The MediaMTX event shipper (custom media image) generates the event ID,
+   signs the payload (HMAC + timestamp), and POSTs it to the API. The API
+   deduplicates events in `webhook_events`, moves lifecycle state, and writes
+   a transcode job to the outbox row in the same transaction; a dispatcher
+   pushes it to Redis Streams. The reconciler remains the fallback for missed
+   hooks.
 2. A worker claims the job with a lease/fencing token, probes the source with
    `ffprobe`, then starts FFmpeg reading from MediaMTX over RTSP/SRT on the
    private network. It encodes the rendition ladder into a per-attempt
@@ -206,9 +236,9 @@ Target layout (new services are added as we reach them, not all at once):
 
 ```
 client/    Next.js web app and player
-server/    Elysia control-plane API (stream lifecycle, keys, playback info, auth hook, reconciler)
+server/    Elysia control-plane API (stream lifecycle, keys, playback info, auth hook, signed ingest hooks, reconciler)
 worker/    FFmpeg transcoder worker + supervisor (Phase 2)
-media/     MediaMTX configuration (Phase 1)
+media/     MediaMTX configuration + custom ingest image with signed event shipper
 origin/    Bun HLS origin service (Phase 1; can be replaced/extended by nginx/Caddy later)
 docs/      Architecture and streaming docs
 ```
@@ -243,19 +273,21 @@ segments or manifests in the database.
 | `channels` | Channel identity and metadata | Owns persistent stream keys; owner/user link added with auth later |
 | `stream_keys` | Ingest credentials | Store a hash, not the raw key; support revoke + rotation; key shown once |
 | `streams` | Logical stream (creator's broadcast) | Title, watch page, timestamps; does not mint a key per call |
-| `stream_sessions` | One ingest run | Codec/resolution/fps source info, ingest/media node, attempt, status, error, timestamps; `ending_at` marks the disconnect grace window; one active per channel |
-| `webhook_events` | Dedupe/audit of signed hooks (Phase 2+; not written by Phase 1 reconciler) | `event_id` primary key; retention/purge policy; event shipper supplies event IDs because MediaMTX does not |
+| `stream_sessions` | One ingest run | Codec/resolution/fps source info, ingest/media node, attempt, status, error, timestamps; `ending_at` marks the disconnect grace window; `last_event_at` rejects stale/out-of-order signed hook events; one active per channel |
+| `webhook_events` | Dedupe/audit of signed ingest hooks | `event_id` primary key; `payload` stores sanitized metadata (`type`, `at`, `path_hash`, `channel_id`, `session_id`, `outcome`) and never the raw path/stream key; retention/purge policy; event shipper supplies event IDs because MediaMTX does not |
 | `outbox` | Reliable side effects (e.g. enqueue transcode job) | Written in the same transaction as `ingesting -> live`; dispatcher claims with `FOR UPDATE SKIP LOCKED` and retries to Redis |
 | `recordings` | VOD metadata (later) | Unique per session; object storage keys, duration, status |
 
 Redis keys (examples, namespaced):
 
 - `hls:session:{session_id}` — maps a public session to MediaMTX's internal `live/<key>` path (TTL; deleted when the session ends)
+- `ingest:progress:{session_id}` — hash `{ bytes, advancedAt }` tracking MediaMTX path inbound bytes and last progress time (24h TTL refreshed per observation) for reconciler idle-publisher detection; any byte change, including reset to 0, updates `advancedAt`; cleared best-effort with session bindings
 - `reconciler:stream-sessions:{media_node_id}` — compare-and-expire lease so one API replica per media node reconciles at a time
 - `live:session:{id}` — live state cache with TTL (later)
 - `stream:jobs` — Redis Stream of transcode command jobs (`transcode.start`, group `workers`); at-least-once delivery with ACK
 - `worker:lease:{session_id}` — TTL lease hash (`owner`, `attempt`, `fence`) for the session's active worker
 - `worker:fence:{session_id}` — monotonic fencing counter; each new lease owner gets a higher token
+- `worker:lease-seen:{session_id}` — last successful acquire/renew/release timestamp (1h TTL) used by the reconciler to detect missing/expired worker leases without mutating the lease
 - `presence:viewers:{stream_id}` — approximate viewer tracking (later)
 - `ratelimit:{scope}:{id}` — counters (later)
 
@@ -264,15 +296,15 @@ Redis keys (examples, namespaced):
 | Method | Path | Purpose | Status |
 |---|---|---|---|
 | `POST` | `/api/streams` | Create/update the channel's single stream; no key or playback URL in the response | implemented |
-| `POST` | `/api/channels/:id/stream-key` | Create/rotate channel key and return ingest URLs once | planned behind auth; `db:seed --rotate` for now |
+| `POST` | `/api/channels/:id/stream-key` | Create/rotate/revoke channel key and return ingest URLs once | planned behind auth; `db:seed --rotate` / `--revoke` for now |
 | `GET` | `/api/streams/:id` | Stream status, active session, available renditions | implemented |
 | `GET` | `/api/streams/:id/playback` | `offline`, or live session URL (`.../index.m3u8` in Phase 1) | implemented |
 | `POST` | `/internal/mediamtx/auth` | MediaMTX auth hook for publish/read/playback/api/metrics/pprof | implemented |
 | `POST` | `/internal/workers/lease` | Acquire/renew a session/attempt lease; returns fencing token | implemented |
 | `POST` | `/internal/workers/heartbeat` | Renew lease TTL; stale fencing token returns `409 lease_lost` | implemented |
 | `POST` | `/internal/workers/release` | Release lease; stale fencing token returns `409 lease_lost` | implemented |
-| `POST` | `/internal/hooks/ingest` | Signed, timestamped, idempotent ingest events from the event shipper | planned (Phase 2+) |
-| `POST` | `/internal/hooks/worker` | Signed worker status/attempt events (beyond lease heartbeat) | planned (Phase 2) |
+| `POST` | `/internal/workers/status` | Lease-fenced worker degradation report with bounded reason | implemented |
+| `POST` | `/internal/hooks/ingest` | Signed, timestamped, idempotent ingest events from the event shipper | implemented |
 | `GET` | `/health` | Liveness (no database dependency) | implemented |
 | `GET` | `/ready` | Readiness (database check) | implemented |
 | `GET` | `/metrics` | Prometheus metrics | planned |
@@ -282,10 +314,18 @@ requires the `MEDIA_HOOK_SECRET` query secret and enforces publish key checks
 and private-IP checks per action. The worker lease endpoints require the
 `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a private peer address;
 acquire rejects missing/non-active sessions, attempt mismatches, and lease
-conflicts, while heartbeat/release reject stale fencing tokens as `lease_lost`.
-Future signed hooks will use HMAC + a replay window; MediaMTX's raw hooks have
-no event ID, so our event shipper generates one. Auth, chat, and catalog
-endpoints come later.
+conflicts, heartbeat/release reject stale fencing tokens as `lease_lost`, and
+status reports require a live/degraded session, matching attempt, and the
+current lease owner/attempt/fence before applying a bounded degradation reason.
+Signed ingest hooks require the `x-event-timestamp` header (Unix seconds) and
+`x-event-signature` header (hex HMAC-SHA256 over `<timestamp>.<raw body>` using
+`MEDIA_EVENT_SECRET`) within `MEDIA_EVENT_REPLAY_WINDOW_MS`, plus a private
+peer. The signature is verified before the replay window is checked; duplicates
+and ignored valid events still return `202 {"ok":true}`. MediaMTX's raw hooks
+have no event ID, so the event shipper generates a UUID. The hook resolves the
+path's key hash to a channel and requires the active session's Redis media
+binding to match the event path before changing lifecycle state. Auth, chat,
+and catalog endpoints come later.
 
 ## Lifecycle and consistency
 
@@ -305,14 +345,47 @@ Rules:
   expired, and `active → offline|errored` with conditional SQL updates; the
   per-node reconciler runs under a Redis lock and cleans up the Redis session
   mapping after finalizing. Resuming an `ending` session keeps the same
-  session/attempt and does not enqueue another transcode job.
+  session/attempt and does not enqueue another transcode job. A worker's
+  terminal preflight/probe/encoder failure may move `live|degraded → degraded`
+  with a bounded error reason after checking the session/attempt and current
+  lease fence; a lost fence, ending session, or shutdown never reports. Key
+  rotation/revocation locks the channel row, revokes active `stream_keys`, ends
+  any active session as `offline` with `stream_key_revoked`, and resets
+  `bindings_deleted_at` so Redis cleanup can be retried; after commit the
+  orchestration service kicks matching MediaMTX RTMP/SRT publishers through the
+  control API and deletes the session media/output bindings. Publish auth
+  takes the same channel lock for its active-key recheck and verifies session
+  activity again after writing the Redis binding.
+- Idle-publisher detection: for ready `live|degraded` sessions with a known
+  MediaMTX `inboundBytes`/`bytesReceived`, the reconciler atomically updates
+  `ingest:progress:<session_id>` (hash `bytes`/`advancedAt`, 24h refreshed TTL).
+  Any counter change, including a reset to 0, refreshes `advancedAt`. Once the
+  counter has been unchanged for `INGEST_IDLE_TIMEOUT_MS` (default `30000`,
+  server-only, range `1000..3600000`), the reconciler kicks matching RTMP/SRT
+  publishers first and finalizes the session `errored` with `ingest_idle` only
+  when the kick succeeds (including zero matches). A kick exception or
+  `failed > 0` leaves the session active and retries next tick. Missing byte
+  counts and progress-store read errors never guess idle; failures log only
+  bounded metadata (session ID, error name, or counts), never path or key.
+  Binding cleanup clears the progress key; clear failures are logged without
+  blocking `bindings_deleted_at`.
+- Graceful shutdown is idempotent and bounded: API/origin stop accepting new
+  connections and drain in-flight requests before closing dependencies; the
+  worker stops claiming, aborts the active job as pending for reclaim, stops
+  FFmpeg by process group, and releases its lease. Every service runs all
+  cleanup steps after a failure, sets exit code 1 on cleanup errors, and
+  force-exits after 20s or immediately on a second signal.
 - External side effects (enqueue job, update cache, send event) go through the
   `outbox` table + dispatcher, or are safely retryable. The `transcode.start`
   row is inserted in the same transaction as `ingesting → live`; do not rely on
   "DB commit then publish" without reconciliation. Delivery is at-least-once,
   and the Redis lease/fencing contract makes duplicate job delivery safe.
-- Signed hook events carry an event ID + timestamp; duplicates and replays are
-  ignored. The event shipper generates IDs since MediaMTX does not.
+- Signed hook events carry a UUID event ID + timestamp; duplicates are
+  deduplicated in `webhook_events`, replays outside the window are rejected
+  after signature verification, and stale/out-of-order events are ignored
+  using `last_event_at`. The event shipper generates IDs since MediaMTX does
+  not. Lifecycle changes and the outbox row commit in one transaction with the
+  dedupe insert.
 - Heartbeats/leases from workers plus a reconciler handle missed events,
   expired leases, and crashed processes. A long-running transcode job is a
   leased session, not an unacked Redis message held for hours. The lease is
@@ -381,7 +454,7 @@ hardware:
 | Postgres down | Control plane degrades; existing media path unaffected; new auth/state changes fail; reconcile when back |
 | Redis down | Origin serves active playback from its bounded local mapping cache; new auth bindings fail, reconciler pauses, queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
 | MediaMTX/ingest node down | Publishers drop and must reconnect to an available node; workers see input failure and retry/degrade |
-| Worker/FFmpeg crash | Lease expires or supervisor restarts into a new attempt with backoff/master swap; session `degraded`; alert |
+| Worker/FFmpeg crash | Supervisor restarts into a new attempt with backoff/master swap; a terminal failure report marks the session `degraded` while the lease is held; otherwise the reconciler sees the lease absent after TTL + grace and marks the live session `degraded`; alert |
 | Media node (worker+origin) down | Session ends/restarts on another media node with a new path; playback info updates; players reload |
 | Origin disk full | Stop accepting new segments before 100%; sweeper evicts old window; alert |
 | CDN issue | Fallback to origin or second CDN later; player retries |
@@ -398,8 +471,10 @@ should become an integration test or a runbook item as the feature lands.
   window; do not flap offline/online.
 - Second publisher using the same key: reject by default (optionally allow
   takeover); never let two sources write the same path.
-- Bad, revoked, or leaked key: reject at auth hook; support rotation that kills
-  the active session.
+- Bad, revoked, or leaked key: reject at auth hook; rotation/revocation ends
+  the active session, kicks matching MediaMTX RTMP/SRT publishers via the
+  control API, and cleans Redis bindings (retrying cleanup through
+  `bindings_deleted_at`; the CLI warns/exits non-zero if a kick fails).
 - Unsupported codec/container, VFR, interlaced, rotated, odd dimensions,
   10-bit/HDR: inspect with ffprobe; normalize or reject with a clear error.
 - Missing audio, 5.1 audio, multiple audio tracks: generate silent audio,
@@ -411,16 +486,20 @@ should become an integration test or a runbook item as the feature lands.
   align; document startup wait for first keyframe.
 - Bitrate spikes/network loss: SRT with latency buffer, monitor dropped frames,
   reject or degrade cleanly.
-- Idle publisher (connected, no data): heartbeat/stale timeout ends the session.
+- Idle publisher (connected, no data): the reconciler tracks MediaMTX
+  `inboundBytes` per session in Redis and ends a ready `live|degraded` session
+  as `errored`/`ingest_idle` after `INGEST_IDLE_TIMEOUT_MS` without a byte
+  change, kicking matching RTMP/SRT publishers first and retrying on kick
+  failure; missing counters or progress-read errors do not guess idle.
 - Worker `action=read` auth allowed only on private network/internal credential.
 - Server restart must not invalidate stream keys (no in-memory keys in prod).
 - Phase 1 MediaMTX built-in HLS must not expose the ingest path containing the
   stream key to viewers. The origin resolves `/hls/<sessionId>/...` through
   Redis to the internal path, so keys never appear in playback URLs. Phase 2
   playback paths are session-scoped and separate from ingest keys as well.
-- Phase 1 publisher reconnect after disconnect creates a new session after
-  the reconciler finalizes the old one (or after the 20s startup grace if the
-  stream never became ready); a short reconnect grace window is Phase 2 work.
+- A publisher reconnect inside `RECONNECT_GRACE_MS` resumes the same
+  session; a reconnect after the old session finalizes creates a new session.
+  Signed hooks drive the transitions and the reconciler remains the fallback.
 - Phase 1 MediaMTX leaves root-owned init files/playlists after a muxer closes;
   newly started sessions overwrite playlists and use new hash-prefixed init
   segments, so playback stays correct, but a disk sweeper is still needed
@@ -496,7 +575,8 @@ should become an integration test or a runbook item as the feature lands.
 - API/DB/Redis outage during stream start: retryable jobs via outbox, reconcile.
 - Long-running jobs: leases/fencing refreshed by heartbeat, not unacked Redis
   messages held for hours; duplicate/stale workers refused.
-- Worker/node crash: lease expiry, new attempt/new media node, orphan cleanup.
+- Worker/node crash: reconciler detects the expired/missing lease and degrades
+  the live session; new attempt/new media node and orphan cleanup.
 - Viewers joining before all renditions exist: worker master lists only ready
   variants and updates atomically.
 - Recording/VOD: continuous segment upload during the stream; never reconstruct
@@ -584,15 +664,16 @@ Minimum instrumentation:
 
 **Phase 1 — live source to browser**
 Implemented: MediaMTX 1.23.0 (RTMP/SRT + built-in fMP4 HLS passthrough) in
-Compose, persisted bootstrap channel/key, stream/playback API, auth hook,
-per-node path reconciler with reconnect grace, outbox dispatcher to Redis
-Streams, worker lease/fencing contract with a fake worker, and the
-session-scoped origin. Remaining: the watch page with hls.js and an OBS
-acceptance pass. Event-shipper hooks are replaced in Phase 1 by reconciler
-polling because the pinned MediaMTX image is distroless; signed hooks land
-with Phase 2/3. Success: OBS publishes, viewers watch source quality without
-the stream key reaching them, keys survive API restart, and
-disconnect/reconnect updates status while reusing the session inside grace.
+Compose with a custom hook image, persisted bootstrap channel/key,
+stream/playback API, auth hook, signed lifecycle hooks with webhook dedupe,
+per-node path reconciler with reconnect grace and idle-publisher timeout,
+outbox dispatcher to Redis Streams, worker lease/fencing contract with a fake
+worker, and the session-scoped origin. Remaining: the watch page with hls.js
+and an OBS acceptance pass. The reconciler remains the safety net for missed
+hooks.
+Success: OBS publishes, viewers watch source quality without the stream key
+reaching them, keys survive API restart, and disconnect/reconnect updates
+status while reusing the session inside grace.
 
 **Phase 2 — transcode ladder and ABR**
 Worker service with ffprobe preflight, FFmpeg supervisor + attempt directories,
@@ -605,8 +686,9 @@ in sync, killing FFmpeg recovers via a new attempt.
 Full Postgres schema + migrations, stream state machine, signed/idempotent
 hooks, outbox/dispatcher, leases/fencing, reconciler, API endpoints, basic
 viewer count. Outbox/dispatcher, Redis Streams job delivery, reconnect grace,
-and the worker lease/fencing API contract are already in place from Phase 1;
-signed hooks and the real worker consumer remain.
+signed lifecycle hooks with webhook dedupe, the worker lease/fencing API
+contract, and the real worker consumer are already in place from Phases 1–2;
+viewer counts and the watch page remain.
 
 **Phase 4 — interactivity and low latency**
 LL-HLS through a real packager/remux path (MediaMTX/OvenMediaEngine or

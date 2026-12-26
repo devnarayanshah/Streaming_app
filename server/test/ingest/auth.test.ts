@@ -27,13 +27,17 @@ function auth(overrides: Partial<MediaMtxAuth> = {}): MediaMtxAuth {
 
 function deps(overrides: Partial<PublishDeps> = {}): PublishDeps {
   return {
-    async findChannelIdByKeyHash(hash) {
-      return hash === hashStreamKey(streamKey) ? "channel-1" : null;
+    async findActiveKeyByHash(hash) {
+      return hash === hashStreamKey(streamKey)
+        ? { keyId: "key-1", channelId: "channel-1" }
+        : null;
     },
     async startSession() {
       return { ok: true, sessionId: "session-1" };
     },
-    async bindMediaPath() {},
+    async bindMediaPath() {
+      return "bound";
+    },
     async abortSession() {},
     ...overrides,
   };
@@ -92,15 +96,22 @@ describe("isPrivateIp", () => {
 describe("authorizePublish", () => {
   test("accepts a valid key and binds the internal media path", async () => {
     let bound = null as { sessionId: string; path: string } | null;
+    let startedWith = null as { channelId: string; keyId: string } | null;
     const decision = await authorizePublish(
       auth(),
       deps({
+        async startSession(input) {
+          startedWith = input;
+          return { ok: true, sessionId: "session-1" };
+        },
         async bindMediaPath(sessionId, path) {
           bound = { sessionId, path };
+          return "bound";
         },
       }),
     );
     expect(decision).toEqual({ ok: true });
+    expect(startedWith).toEqual({ channelId: "channel-1", keyId: "key-1" });
     expect(bound).toEqual({ sessionId: "session-1", path: mediaPath });
   });
 
@@ -109,9 +120,9 @@ describe("authorizePublish", () => {
     const decision = await authorizePublish(
       auth({ path: "live/short" }),
       deps({
-        async findChannelIdByKeyHash() {
+        async findActiveKeyByHash() {
           called = true;
-          return "channel-1";
+          return { keyId: "key-1", channelId: "channel-1" };
         },
       }),
     );
@@ -128,6 +139,47 @@ describe("authorizePublish", () => {
     if (decision.ok) return;
     expect(decision.status).toBe(401);
     expect(decision.code).toBe("invalid_stream_key");
+  });
+
+  test("rejects a key revoked between lookup and session creation", async () => {
+    let bound = false;
+    const decision = await authorizePublish(
+      auth(),
+      deps({
+        async startSession() {
+          return { ok: false, reason: "key_revoked" };
+        },
+        async bindMediaPath() {
+          bound = true;
+          return "bound";
+        },
+      }),
+    );
+    expect(decision.ok).toBe(false);
+    if (decision.ok) return;
+    expect(decision.status).toBe(401);
+    expect(decision.code).toBe("invalid_stream_key");
+    expect(bound).toBe(false);
+  });
+
+  test("rejects a publish whose session became inactive while binding", async () => {
+    let aborted = false;
+    const decision = await authorizePublish(
+      auth(),
+      deps({
+        async bindMediaPath() {
+          return "inactive";
+        },
+        async abortSession() {
+          aborted = true;
+        },
+      }),
+    );
+    expect(decision.ok).toBe(false);
+    if (decision.ok) return;
+    expect(decision.status).toBe(401);
+    expect(decision.code).toBe("invalid_stream_key");
+    expect(aborted).toBe(false);
   });
 
   test("rejects duplicate active sessions", async () => {

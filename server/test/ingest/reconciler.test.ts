@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { Db } from "../../src/db/client";
-import type { MediaApi } from "../../src/media/client";
+import type { MediaApi, MediaPublisherKicker } from "../../src/media/client";
 import type { MediaOutputStore } from "../../src/media/output-store";
+import type { MediaProgressStore } from "../../src/media/progress-store";
 import type { MediaStore } from "../../src/media/store";
+import type { WorkerLeaseInspector } from "../../src/workers/lease";
 import {
+  DEFAULT_INGEST_IDLE_TIMEOUT_MS,
   planSessionReconciliation,
   reconcileOnce,
   type ReconcileDeps,
@@ -177,6 +180,192 @@ describe("planSessionReconciliation", () => {
     ).toEqual({ action: "finalize", status: "offline", error: null });
   });
 
+  test("does not degrade a live session while a worker lease is active", () => {
+    expect(
+      planSessionReconciliation({
+        status: "live",
+        startedAt,
+        endingAt: null,
+        hasMediaBinding: true,
+        mediaPathReady: true,
+        now: expired,
+        workerLease: { state: "active" },
+        workerLeaseTtlMs: 15_000,
+        workerLeaseGraceMs: 30_000,
+      }),
+    ).toEqual({ action: "none" });
+  });
+
+  test("degrades a live session when its lease was never seen after the grace window", () => {
+    const insideGrace = new Date(startedAt.getTime() + 29_999);
+    const atGrace = new Date(startedAt.getTime() + 30_000);
+    const base = {
+      status: "live" as const,
+      startedAt,
+      endingAt: null,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      workerLease: { state: "absent" as const, lastSeenAt: null },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    };
+
+    expect(planSessionReconciliation({ ...base, now: insideGrace })).toEqual({
+      action: "none",
+    });
+    expect(planSessionReconciliation({ ...base, now: atGrace })).toEqual({
+      action: "mark_degraded",
+      error: "worker_lease_missing",
+    });
+  });
+
+  test("uses the last ingest event as the reference when no lease was ever seen", () => {
+    const lastEventAt = new Date(startedAt.getTime() + 50_000);
+    const now = new Date(startedAt.getTime() + 60_000);
+    const base = {
+      status: "live" as const,
+      startedAt,
+      endingAt: null,
+      lastEventAt,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      workerLease: { state: "absent" as const, lastSeenAt: null },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    };
+
+    expect(planSessionReconciliation({ ...base, now })).toEqual({
+      action: "none",
+    });
+    expect(
+      planSessionReconciliation({
+        ...base,
+        now: new Date(lastEventAt.getTime() + 30_000),
+      }),
+    ).toEqual({ action: "mark_degraded", error: "worker_lease_missing" });
+  });
+
+  test("degrades a live session after a previously seen lease expires plus grace", () => {
+    const lastSeenAt = new Date(startedAt.getTime() + 10_000);
+    const base = {
+      status: "live" as const,
+      startedAt,
+      endingAt: null,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      workerLease: { state: "absent" as const, lastSeenAt },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    };
+
+    expect(
+      planSessionReconciliation({
+        ...base,
+        now: new Date(lastSeenAt.getTime() + 44_999),
+      }),
+    ).toEqual({ action: "none" });
+    expect(
+      planSessionReconciliation({
+        ...base,
+        now: new Date(lastSeenAt.getTime() + 45_000),
+      }),
+    ).toEqual({ action: "mark_degraded", error: "worker_lease_expired" });
+  });
+
+  test("leaves degraded sessions alone and does not lease-check non-live states", () => {
+    const expiredLease = { state: "absent" as const, lastSeenAt: startedAt };
+    expect(
+      planSessionReconciliation({
+        status: "degraded",
+        startedAt,
+        endingAt: null,
+        hasMediaBinding: true,
+        mediaPathReady: true,
+        now: expired,
+        workerLease: expiredLease,
+      }),
+    ).toEqual({ action: "none" });
+
+    for (const status of ["ingesting", "transcoding"] as const) {
+      expect(
+        planSessionReconciliation({
+          status,
+          startedAt,
+          endingAt: null,
+          hasMediaBinding: true,
+          mediaPathReady: true,
+          now: expired,
+          workerLease: expiredLease,
+        }),
+      ).toEqual(status === "ingesting" ? { action: "mark_live" } : { action: "none" });
+    }
+
+    expect(
+      planSessionReconciliation({
+        status: "ending",
+        startedAt,
+        endingAt: new Date(startedAt.getTime() + 50_000),
+        hasMediaBinding: true,
+        mediaPathReady: false,
+        now: expired,
+        workerLease: expiredLease,
+      }),
+    ).toEqual({ action: "none" });
+  });
+
+  test("prioritizes a missing media path over worker lease loss", () => {
+    expect(
+      planSessionReconciliation({
+        status: "live",
+        startedAt,
+        endingAt: null,
+        hasMediaBinding: true,
+        mediaPathReady: false,
+        now: expired,
+        workerLease: { state: "absent", lastSeenAt: startedAt },
+        workerLeaseTtlMs: 15_000,
+        workerLeaseGraceMs: 30_000,
+      }),
+    ).toEqual({ action: "mark_ending" });
+  });
+
+  test("finalizes live or degraded sessions after the ingest idle timeout", () => {
+    const base = {
+      startedAt,
+      endingAt: null,
+      hasMediaBinding: true,
+      mediaPathReady: true,
+      now: expired,
+      workerLease: { state: "active" as const },
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+      ingestIdleTimeoutMs: 30_000,
+    };
+
+    expect(
+      planSessionReconciliation({ ...base, status: "live", idleForMs: 29_999 }),
+    ).toEqual({ action: "none" });
+    expect(
+      planSessionReconciliation({ ...base, status: "live", idleForMs: 30_000 }),
+    ).toEqual({
+      action: "finalize",
+      status: "errored",
+      error: "ingest_idle",
+      kickPublisher: true,
+    });
+    expect(
+      planSessionReconciliation({ ...base, status: "degraded", idleForMs: 30_000 }),
+    ).toEqual({
+      action: "finalize",
+      status: "errored",
+      error: "ingest_idle",
+      kickPublisher: true,
+    });
+    expect(
+      planSessionReconciliation({ ...base, status: "live", idleForMs: undefined }),
+    ).toEqual({ action: "none" });
+  });
+
   test("handles transcoding and already-ended states", () => {
     expect(
       planSessionReconciliation({
@@ -235,6 +424,613 @@ function makeOutputStore(overrides: Partial<MediaOutputStore> = {}): MediaOutput
   };
 }
 
+function makeLeaseInspector(
+  overrides: Partial<WorkerLeaseInspector> = {},
+): WorkerLeaseInspector {
+  return {
+    async inspect() {
+      return { state: "absent", lastSeenAt: null };
+    },
+    ...overrides,
+  };
+}
+
+function makeProgressStore(
+  overrides: Partial<MediaProgressStore> = {},
+): MediaProgressStore {
+  return {
+    async observe(input) {
+      return {
+        inboundBytes: input.inboundBytes,
+        lastAdvancedAt: input.now,
+        advanced: true,
+      };
+    },
+    async clearSessionProgress() {},
+    ...overrides,
+  };
+}
+
+function makeKicker(
+  overrides: Partial<MediaPublisherKicker> = {},
+): MediaPublisherKicker {
+  return {
+    async kickPublishers() {
+      return { matched: 0, kicked: 0, failed: 0 };
+    },
+    ...overrides,
+  };
+}
+
+type LiveSessionFixture = {
+  id: string;
+  channelId: string;
+  status: "live" | "degraded" | "ingesting" | "transcoding" | "ending";
+  attempt: number;
+  startedAt: Date;
+  endingAt: Date | null;
+  lastEventAt: Date | null;
+};
+
+const liveSession: LiveSessionFixture = {
+  id: sessionId,
+  channelId: "22222222-2222-4222-8222-222222222222",
+  status: "live",
+  attempt: 2,
+  startedAt,
+  endingAt: null,
+  lastEventAt: null,
+};
+
+function makeLiveDeps(
+  overrides: Partial<ReconcileDeps> & {
+    session?: Partial<LiveSessionFixture>;
+    now?: () => Date;
+  } = {},
+): {
+  deps: ReconcileDeps;
+  degraded: Array<{ sessionId: string; error: string; expected?: { attempt?: number } }>;
+} {
+  const { session = {}, now = () => expired, ...rest } = overrides;
+  const degraded: Array<{
+    sessionId: string;
+    error: string;
+    expected?: { attempt?: number };
+  }> = [];
+  const activeSession = { ...liveSession, ...session };
+  const deps: ReconcileDeps = {
+    db: {} as Db,
+    nodeId: "media-1",
+    now,
+    ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+    mediaStore: makeMediaStore({
+      async getSessionMediaPath() {
+        return mediaPath;
+      },
+    }),
+    mediaApi: {
+      async listPaths() {
+        return [{ name: mediaPath, ready: true, inboundBytes: 2048 }];
+      },
+    },
+    mediaProgressStore: makeProgressStore(),
+    publisherKicker: makeKicker(),
+    workerLeaseStore: makeLeaseInspector(),
+    ...rest,
+    services: {
+      async listActiveSessions() {
+        return [activeSession];
+      },
+      async listSessionsPendingBindingCleanup() {
+        return [];
+      },
+      async markSessionDegraded(_db, id, error, expected) {
+        degraded.push({ sessionId: id, error, expected });
+        return true;
+      },
+      ...rest.services,
+    },
+  };
+  return { deps, degraded };
+}
+
+describe("reconcileOnce worker lease detection", () => {
+  test("marks a live session degraded when its lease is missing after grace", async () => {
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: null };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 0,
+      markedDegraded: 1,
+      finalized: 0,
+      cleanedBindings: 0,
+    });
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+  });
+
+  test("marks a live session degraded when its lease expired plus grace", async () => {
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: startedAt };
+        },
+      }),
+      workerLeaseTtlMs: 15_000,
+      workerLeaseGraceMs: 30_000,
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_expired", expected: { attempt: 2 } },
+    ]);
+  });
+
+  test("leaves a live session alone when a current-attempt lease is active or within grace", async () => {
+    const active = makeLiveDeps({
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-a",
+            attempt: 2,
+            fence: 7,
+            remainingTtlMs: 12_000,
+            lastSeenAt: startedAt,
+          };
+        },
+      }),
+    });
+    const activeSummary = await reconcileOnce(active.deps);
+    expect(activeSummary.markedDegraded).toBe(0);
+    expect(active.degraded).toEqual([]);
+
+    const withinGrace = makeLiveDeps({
+      now: () => fresh,
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: null };
+        },
+      }),
+      workerLeaseGraceMs: 30_000,
+    });
+    const graceSummary = await reconcileOnce(withinGrace.deps);
+    expect(graceSummary.markedDegraded).toBe(0);
+    expect(withinGrace.degraded).toEqual([]);
+  });
+
+  test("treats an active lease from a stale attempt as absent", async () => {
+    const { deps, degraded } = makeLiveDeps({
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-old",
+            attempt: 1,
+            fence: 3,
+            remainingTtlMs: 12_000,
+            lastSeenAt: null,
+          };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+  });
+
+  test("does not degrade degraded sessions or live sessions whose media path is gone", async () => {
+    const degradedLease = makeLeaseInspector({
+      async inspect() {
+        return { state: "absent", lastSeenAt: startedAt };
+      },
+    });
+    const alreadyDegraded = makeLiveDeps({
+      session: { status: "degraded" },
+      workerLeaseStore: degradedLease,
+    });
+    const degradedSummary = await reconcileOnce(alreadyDegraded.deps);
+    expect(degradedSummary.markedDegraded).toBe(0);
+    expect(degradedSummary.markedEnding).toBe(0);
+    expect(alreadyDegraded.degraded).toEqual([]);
+
+    const pathsGone = makeLiveDeps({
+      workerLeaseStore: degradedLease,
+      mediaApi: {
+        async listPaths() {
+          return [];
+        },
+      },
+      services: {
+        async markSessionEnding() {
+          return true;
+        },
+      },
+    });
+    const endingSummary = await reconcileOnce(pathsGone.deps);
+    expect(endingSummary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 1,
+      markedDegraded: 0,
+      finalized: 0,
+      cleanedBindings: 0,
+    });
+    expect(pathsGone.degraded).toEqual([]);
+  });
+});
+
+describe("reconcileOnce ingest idle timeout", () => {
+  test("kicks and finalizes an idle publisher, then clears progress and bindings", async () => {
+    const events: string[] = [];
+    const finalized: Array<{
+      sessionId: string;
+      status: string;
+      error: string | null;
+      expected?: { status?: string; endingAt?: Date | null };
+    }> = [];
+    const cleaned: Date[] = [];
+    const kickedPaths: string[] = [];
+
+    const { deps } = makeLiveDeps({
+      now: () => expired,
+      mediaApi: {
+        async listPaths() {
+          return [{ name: mediaPath, ready: true, inboundBytes: 4096 }];
+        },
+      },
+      mediaProgressStore: makeProgressStore({
+        async observe(input) {
+          return {
+            inboundBytes: input.inboundBytes,
+            lastAdvancedAt: new Date(input.now.getTime() - 30_000),
+            advanced: false,
+          };
+        },
+        async clearSessionProgress(id) {
+          events.push(`clear:${id}`);
+        },
+      }),
+      publisherKicker: makeKicker({
+        async kickPublishers(path) {
+          events.push("kick");
+          kickedPaths.push(path);
+          return { matched: 1, kicked: 1, failed: 0 };
+        },
+      }),
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-a",
+            attempt: 2,
+            fence: 7,
+            remainingTtlMs: 12_000,
+            lastSeenAt: startedAt,
+          };
+        },
+      }),
+      services: {
+        async finalizeSession(_db, id, status, error, expected) {
+          events.push("finalize");
+          finalized.push({ sessionId: id, status, error, expected });
+          return true;
+        },
+        async markSessionBindingsCleaned(_db, _id, now) {
+          events.push("cleaned");
+          cleaned.push(now ?? new Date(0));
+        },
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 0,
+      markedDegraded: 0,
+      finalized: 1,
+      cleanedBindings: 1,
+    });
+    expect(kickedPaths).toEqual([mediaPath]);
+    expect(finalized).toEqual([
+      {
+        sessionId,
+        status: "errored",
+        error: "ingest_idle",
+        expected: { status: "live" },
+      },
+    ]);
+    expect(events).toEqual(["kick", "finalize", `clear:${sessionId}`, "cleaned"]);
+    expect(cleaned).toEqual([expired]);
+  });
+
+  test("resets idle time when the inbound byte counter advances", async () => {
+    let now = expired;
+    let currentBytes = 1000;
+    let lastBytes = 1000;
+    let lastAdvancedAt = new Date(expired.getTime() - 10_000);
+    const finalizedErrors: Array<string | null> = [];
+    let kickCalls = 0;
+
+    const { deps } = makeLiveDeps({
+      now: () => now,
+      mediaApi: {
+        async listPaths() {
+          return [{ name: mediaPath, ready: true, inboundBytes: currentBytes }];
+        },
+      },
+      mediaProgressStore: makeProgressStore({
+        async observe(input) {
+          const advanced = input.inboundBytes !== lastBytes;
+          if (advanced) {
+            lastBytes = input.inboundBytes;
+            lastAdvancedAt = input.now;
+          }
+          return {
+            inboundBytes: input.inboundBytes,
+            lastAdvancedAt,
+            advanced,
+          };
+        },
+        async clearSessionProgress() {},
+      }),
+      publisherKicker: makeKicker({
+        async kickPublishers() {
+          kickCalls += 1;
+          return { matched: 1, kicked: 1, failed: 0 };
+        },
+      }),
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-a",
+            attempt: 2,
+            fence: 7,
+            remainingTtlMs: 12_000,
+            lastSeenAt: startedAt,
+          };
+        },
+      }),
+      services: {
+        async finalizeSession(_db, _id, _status, error) {
+          finalizedErrors.push(error);
+          return true;
+        },
+        async markSessionBindingsCleaned() {},
+      },
+    });
+
+    const first = await reconcileOnce(deps);
+    expect(first.finalized).toBe(0);
+
+    now = new Date(expired.getTime() + 40_000);
+    currentBytes = 2000;
+    const second = await reconcileOnce(deps);
+    expect(second.finalized).toBe(0);
+    expect(kickCalls).toBe(0);
+
+    now = new Date(expired.getTime() + 80_000);
+    const third = await reconcileOnce(deps);
+    expect(third.finalized).toBe(1);
+    expect(finalizedErrors).toEqual(["ingest_idle"]);
+    expect(kickCalls).toBe(1);
+  });
+
+  test("also ends degraded sessions after the idle timeout", async () => {
+    const finalizedErrors: Array<string | null> = [];
+    const { deps } = makeLiveDeps({
+      session: { status: "degraded" },
+      now: () => expired,
+      mediaProgressStore: makeProgressStore({
+        async observe(input) {
+          return {
+            inboundBytes: input.inboundBytes,
+            lastAdvancedAt: new Date(input.now.getTime() - 31_000),
+            advanced: false,
+          };
+        },
+        async clearSessionProgress() {},
+      }),
+      publisherKicker: makeKicker({
+        async kickPublishers() {
+          return { matched: 1, kicked: 1, failed: 0 };
+        },
+      }),
+      services: {
+        async finalizeSession(_db, _id, _status, error) {
+          finalizedErrors.push(error);
+          return true;
+        },
+        async markSessionBindingsCleaned() {},
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.finalized).toBe(1);
+    expect(finalizedErrors).toEqual(["ingest_idle"]);
+  });
+
+  test("keeps the session active and retries when kicking the idle publisher fails", async () => {
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const finalized: string[] = [];
+    const cleared: string[] = [];
+    const kickedPaths: string[] = [];
+    let attempt = 0;
+
+    const { deps } = makeLiveDeps({
+      now: () => expired,
+      log: (message, meta) => logs.push({ message, meta }),
+      mediaProgressStore: makeProgressStore({
+        async observe(input) {
+          return {
+            inboundBytes: input.inboundBytes,
+            lastAdvancedAt: new Date(input.now.getTime() - 30_000),
+            advanced: false,
+          };
+        },
+        async clearSessionProgress(id) {
+          cleared.push(id);
+        },
+      }),
+      publisherKicker: makeKicker({
+        async kickPublishers(path) {
+          kickedPaths.push(path);
+          attempt += 1;
+          if (attempt === 1) return { matched: 2, kicked: 1, failed: 1 };
+          if (attempt === 2) throw new Error(`kick failed for ${path}`);
+          return { matched: 2, kicked: 2, failed: 0 };
+        },
+      }),
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-a",
+            attempt: 2,
+            fence: 7,
+            remainingTtlMs: 12_000,
+            lastSeenAt: startedAt,
+          };
+        },
+      }),
+      services: {
+        async finalizeSession(_db, id, status, error) {
+          finalized.push(`${id}:${status}:${error}`);
+          return true;
+        },
+        async markSessionBindingsCleaned() {},
+      },
+    });
+
+    const first = await reconcileOnce(deps);
+    expect(first.finalized).toBe(0);
+    expect(first.cleanedBindings).toBe(0);
+    expect(finalized).toEqual([]);
+    expect(cleared).toEqual([]);
+
+    const second = await reconcileOnce(deps);
+    expect(second.finalized).toBe(0);
+    expect(second.cleanedBindings).toBe(0);
+    expect(finalized).toEqual([]);
+    expect(cleared).toEqual([]);
+
+    const third = await reconcileOnce(deps);
+    expect(third.finalized).toBe(1);
+    expect(third.cleanedBindings).toBe(1);
+    expect(finalized).toEqual([`${sessionId}:errored:ingest_idle`]);
+    expect(cleared).toEqual([sessionId]);
+    expect(kickedPaths).toEqual([mediaPath, mediaPath, mediaPath]);
+    expect(logs.map((entry) => entry.message)).toEqual([
+      "failed to kick idle publisher",
+      "failed to kick idle publisher",
+    ]);
+    expect(logs[0]?.meta).toEqual({ sessionId, matched: 2, failed: 1 });
+    expect(logs[1]?.meta).toEqual({ sessionId, name: "Error" });
+    const logged = JSON.stringify(logs);
+    expect(logged).not.toContain(mediaPath);
+    expect(logged).not.toContain("a".repeat(32));
+  });
+
+  test("does not guess idle when progress observation fails and keeps reconciling", async () => {
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      log: (message, meta) => logs.push({ message, meta }),
+      mediaProgressStore: makeProgressStore({
+        async observe() {
+          throw new Error(`progress backend failed for ${mediaPath}`);
+        },
+      }),
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return { state: "absent", lastSeenAt: null };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(summary.finalized).toBe(0);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+    expect(logs).toEqual([
+      {
+        message: "failed to observe media progress",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    const logged = JSON.stringify(logs);
+    expect(logged).not.toContain(mediaPath);
+    expect(logged).not.toContain("a".repeat(32));
+  });
+
+  test("does not observe or finalize when MediaMTX reports no inbound byte count", async () => {
+    let observeCalls = 0;
+    let kickCalls = 0;
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      mediaApi: {
+        async listPaths() {
+          return [{ name: mediaPath, ready: true, inboundBytes: null }];
+        },
+      },
+      mediaProgressStore: makeProgressStore({
+        async observe(input) {
+          observeCalls += 1;
+          return {
+            inboundBytes: input.inboundBytes,
+            lastAdvancedAt: input.now,
+            advanced: true,
+          };
+        },
+      }),
+      publisherKicker: makeKicker({
+        async kickPublishers() {
+          kickCalls += 1;
+          return { matched: 0, kicked: 0, failed: 0 };
+        },
+      }),
+      workerLeaseStore: makeLeaseInspector({
+        async inspect() {
+          return {
+            state: "active",
+            owner: "worker-a",
+            attempt: 2,
+            fence: 7,
+            remainingTtlMs: 12_000,
+            lastSeenAt: startedAt,
+          };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(observeCalls).toBe(0);
+    expect(kickCalls).toBe(0);
+    expect(summary.finalized).toBe(0);
+    expect(summary.markedDegraded).toBe(0);
+    expect(degraded).toEqual([]);
+  });
+});
+
 describe("reconcileOnce binding cleanup", () => {
   test("retries failed binding cleanup with no active sessions and MediaMTX down", async () => {
     let mediaDeleteAttempts = 0;
@@ -247,6 +1043,7 @@ describe("reconcileOnce binding cleanup", () => {
       db: {} as Db,
       nodeId: "media-1",
       now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
       mediaStore: makeMediaStore({
         async deleteSessionMediaPath() {
           mediaDeleteAttempts += 1;
@@ -264,6 +1061,9 @@ describe("reconcileOnce binding cleanup", () => {
           throw new Error("mediamtx down");
         },
       },
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker(),
+      workerLeaseStore: makeLeaseInspector(),
       log: (message, meta) => logs.push({ message, meta }),
       services: {
         async listActiveSessions() {
@@ -283,6 +1083,7 @@ describe("reconcileOnce binding cleanup", () => {
       checked: 0,
       markedLive: 0,
       markedEnding: 0,
+      markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
     });
@@ -313,6 +1114,7 @@ describe("reconcileOnce binding cleanup", () => {
       db: {} as Db,
       nodeId: "media-1",
       now: () => expired,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
       mediaStore: makeMediaStore({
         async getSessionMediaPath() {
           return mediaPath;
@@ -332,6 +1134,9 @@ describe("reconcileOnce binding cleanup", () => {
           return [];
         },
       },
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker(),
+      workerLeaseStore: makeLeaseInspector(),
       log: (message) => logs.push(message),
       services: {
         async listActiveSessions() {
@@ -341,8 +1146,10 @@ describe("reconcileOnce binding cleanup", () => {
               id: sessionId,
               channelId: "22222222-2222-4222-8222-222222222222",
               status: "ending",
+              attempt: 1,
               startedAt,
               endingAt,
+              lastEventAt: null,
             },
           ];
         },
@@ -365,6 +1172,7 @@ describe("reconcileOnce binding cleanup", () => {
       checked: 1,
       markedLive: 0,
       markedEnding: 0,
+      markedDegraded: 0,
       finalized: 1,
       cleanedBindings: 0,
     });
@@ -378,11 +1186,59 @@ describe("reconcileOnce binding cleanup", () => {
       checked: 0,
       markedLive: 0,
       markedEnding: 0,
+      markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 1,
     });
     expect(mediaDeleteAttempts).toBe(2);
     expect(outputDeleteAttempts).toBe(2);
     expect(markCleanedCalls).toBe(1);
+  });
+
+  test("logs a progress clear failure without blocking the cleanup marker", async () => {
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const cleaned: string[] = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore(),
+      mediaProgressStore: makeProgressStore({
+        async clearSessionProgress() {
+          throw new Error(`redis failed for ${mediaPath}`);
+        },
+      }),
+      publisherKicker: makeKicker(),
+      mediaApi: {
+        async listPaths() {
+          throw new Error("MediaMTX should not be called");
+        },
+      },
+      workerLeaseStore: makeLeaseInspector(),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [{ id: sessionId }];
+        },
+        async markSessionBindingsCleaned(_db, id) {
+          cleaned.push(id);
+        },
+      },
+    };
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.cleanedBindings).toBe(1);
+    expect(cleaned).toEqual([sessionId]);
+    expect(logs).toEqual([
+      {
+        message: "failed to clear media progress",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
   });
 });

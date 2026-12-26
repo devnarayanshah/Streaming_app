@@ -4,6 +4,7 @@ import {
   channels,
   outbox,
   streams,
+  streamKeys,
   streamSessions,
   type StreamSessionStatus,
 } from "../db/schema";
@@ -46,7 +47,7 @@ export type StartSessionResult =
       stream: typeof streams.$inferSelect;
       resumed: boolean;
     }
-  | { ok: false; reason: "duplicate" | "channel_missing" };
+  | { ok: false; reason: "duplicate" | "channel_missing" | "key_revoked" };
 
 export function isReconnectAllowed(
   endingAt: Date | null,
@@ -65,7 +66,7 @@ export async function startSessionForChannel(
   db: Db,
   channelId: string,
   ingestNode: string,
-  options: { now?: Date; reconnectGraceMs?: number } = {},
+  options: { keyId: string; now?: Date; reconnectGraceMs?: number },
 ): Promise<StartSessionResult> {
   const now = options.now ?? new Date();
   const reconnectGraceMs = options.reconnectGraceMs ?? 15_000;
@@ -78,6 +79,23 @@ export async function startSessionForChannel(
 
     if (!channel) {
       return { ok: false, reason: "channel_missing" };
+    }
+
+    // Re-check the exact key under the channel lock. A concurrent rotation or
+    // revocation cannot commit between this check and session creation.
+    const [activeKey] = await tx
+      .select({ id: streamKeys.id })
+      .from(streamKeys)
+      .where(
+        and(
+          eq(streamKeys.id, options.keyId),
+          eq(streamKeys.channelId, channelId),
+          isNull(streamKeys.revokedAt),
+        ),
+      )
+      .limit(1);
+    if (!activeKey) {
+      return { ok: false, reason: "key_revoked" };
     }
 
     const [stream] = await tx
@@ -145,8 +163,10 @@ export type ActiveSessionSummary = {
   id: string;
   channelId: string;
   status: StreamSessionStatus;
+  attempt: number;
   startedAt: Date;
   endingAt: Date | null;
+  lastEventAt: Date | null;
 };
 
 export async function listActiveSessions(
@@ -159,8 +179,10 @@ export async function listActiveSessions(
       id: streamSessions.id,
       channelId: streamSessions.channelId,
       status: streamSessions.status,
+      attempt: streamSessions.attempt,
       startedAt: streamSessions.startedAt,
       endingAt: streamSessions.endingAt,
+      lastEventAt: streamSessions.lastEventAt,
     })
     .from(streamSessions)
     .where(ingestNode ? and(active, eq(streamSessions.ingestNode, ingestNode)) : active);
@@ -256,6 +278,31 @@ export async function markSessionEnding(
   return Boolean(updated);
 }
 
+// A worker that permanently gives up on an active session (terminal preflight,
+// probe, or encoder failure) moves the still-published session to `degraded`
+// and records a bounded error code. The conditional update keeps a stale report
+// from overwriting a newer lifecycle transition.
+export async function markSessionDegraded(
+  db: Db,
+  sessionId: string,
+  error: string,
+  expected: { attempt?: number } = {},
+): Promise<boolean> {
+  const conditions = [
+    eq(streamSessions.id, sessionId),
+    inArray(streamSessions.status, ["live", "degraded"]),
+  ];
+  if (expected.attempt !== undefined) {
+    conditions.push(eq(streamSessions.attempt, expected.attempt));
+  }
+  const [updated] = await db
+    .update(streamSessions)
+    .set({ status: "degraded", error })
+    .where(and(...conditions))
+    .returning({ id: streamSessions.id });
+  return Boolean(updated);
+}
+
 export type FinalizeSessionExpectation = {
   status?: StreamSessionStatus;
   endingAt?: Date | null;
@@ -324,6 +371,48 @@ export async function markSessionBindingsCleaned(
         isNull(streamSessions.bindingsDeletedAt),
       ),
     );
+}
+
+// A late publish-auth binding can be written after a session was finalized.
+// Clearing the marker forces the reconciler to retry binding deletion if the
+// immediate cleanup fails.
+export async function clearSessionBindingsCleaned(
+  db: Db,
+  sessionId: string,
+): Promise<void> {
+  await db
+    .update(streamSessions)
+    .set({ bindingsDeletedAt: null })
+    .where(eq(streamSessions.id, sessionId));
+}
+
+export async function findActiveSessionByChannelId(db: Db, channelId: string) {
+  const [session] = await db
+    .select()
+    .from(streamSessions)
+    .where(
+      and(
+        eq(streamSessions.channelId, channelId),
+        inArray(streamSessions.status, ACTIVE_SESSION_STATUSES),
+      ),
+    )
+    .orderBy(desc(streamSessions.startedAt))
+    .limit(1);
+  return session ?? null;
+}
+
+export async function isActiveSession(db: Db, sessionId: string): Promise<boolean> {
+  const [session] = await db
+    .select({ id: streamSessions.id })
+    .from(streamSessions)
+    .where(
+      and(
+        eq(streamSessions.id, sessionId),
+        inArray(streamSessions.status, ACTIVE_SESSION_STATUSES),
+      ),
+    )
+    .limit(1);
+  return Boolean(session);
 }
 
 export async function findStreamWithSession(db: Db, streamId: string) {

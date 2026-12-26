@@ -100,6 +100,9 @@ export const streamSessions = pgTable(
     // Set when a live session loses its publisher; the reconciler keeps the
     // session open until endingAt + reconnect grace expires. Cleared on resume.
     endingAt: timestamp("ending_at", { withTimezone: true, mode: "date" }),
+    // Event occurrence time of the last applied signed ingest hook. Used to
+    // reject delayed/out-of-order events after a newer transition.
+    lastEventAt: timestamp("last_event_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     // Set by the reconciler after the Redis session/media/output bindings for
     // a finalized session have been deleted. Left null so a transient Redis

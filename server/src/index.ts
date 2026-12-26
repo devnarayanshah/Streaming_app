@@ -5,18 +5,25 @@ import { startReconciler, type ReconcilerHandle } from "./ingest/reconciler";
 import { createMediaApi } from "./media/client";
 import { RedisReconcilerLock } from "./media/lock";
 import { RedisMediaOutputStore } from "./media/redis-output-store";
+import { RedisMediaProgressStore } from "./media/redis-progress-store";
 import { RedisMediaStore } from "./media/redis-store";
 import { startOutboxDispatcher, type OutboxDispatcherHandle } from "./outbox/dispatcher";
 import { DrizzleOutboxStore } from "./outbox/drizzle-store";
 import { RedisJobPublisher } from "./outbox/redis-publisher";
 import { createRedis } from "./redis/client";
 import { RedisWorkerLeaseStore } from "./workers/lease";
+import { closeRedis, createShutdown, installShutdownSignals } from "./shutdown";
+
+const SHUTDOWN_TIMEOUT_MS = 20_000;
+const log = (message: string, meta?: Record<string, unknown>) =>
+  console.error(message, meta ?? {});
 
 const config = loadConfig();
 const { db, client } = createDb(config.databaseUrl);
 const redis = createRedis(config.redisUrl);
 const mediaStore = new RedisMediaStore(redis);
 const mediaOutputStore = new RedisMediaOutputStore(redis);
+const mediaProgressStore = new RedisMediaProgressStore(redis);
 const mediaApi = createMediaApi(config.mediaApiUrl);
 const workerLeaseStore = new RedisWorkerLeaseStore(redis);
 
@@ -42,10 +49,16 @@ const reconciler: ReconcilerHandle | null = config.runReconciler
       mediaStore,
       mediaOutputStore,
       mediaApi,
+      mediaProgressStore,
+      publisherKicker: mediaApi,
+      workerLeaseStore,
       lock: new RedisReconcilerLock(redis, `reconciler:stream-sessions:${config.mediaNodeId}`),
       intervalMs: config.reconcilerIntervalMs,
       reconnectGraceMs: config.reconnectGraceMs,
-      log: (message, meta) => console.error(message, meta ?? {}),
+      ingestIdleTimeoutMs: config.ingestIdleTimeoutMs,
+      workerLeaseTtlMs: config.workerLeaseTtlMs,
+      workerLeaseGraceMs: config.workerLeaseGraceMs,
+      log,
     })
   : null;
 
@@ -54,20 +67,60 @@ const outboxDispatcher: OutboxDispatcherHandle | null = config.runOutboxDispatch
       store: new DrizzleOutboxStore(db),
       publisher: new RedisJobPublisher(redis),
       intervalMs: config.outboxIntervalMs,
-      log: (message, meta) => console.error(message, meta ?? {}),
+      log,
     })
   : null;
 
-let shuttingDown = false;
-const shutdown = async () => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  await reconciler?.stop();
-  await outboxDispatcher?.stop();
-  await app.stop();
-  await redis.quit().catch(() => redis.disconnect());
-  await client.end();
+let httpDrain: Promise<unknown> | null = null;
+const beginHttpDrain = async (): Promise<void> => {
+  let drain = httpDrain;
+  if (!drain) {
+    try {
+      drain = Promise.resolve(app.stop());
+    } catch (error) {
+      drain = Promise.reject(error);
+    }
+    httpDrain = drain;
+    // The drain promise is awaited by the shutdown step; attach a handler now
+    // so an early rejection is not reported as unhandled while other steps run.
+    drain.catch(() => {});
+  }
+  await drain;
 };
 
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+const forceExit = (code: number) => process.exit(code);
+
+const shutdown = createShutdown({
+  timeoutMs: SHUTDOWN_TIMEOUT_MS,
+  log,
+  onStart: () => {
+    // Stop accepting new HTTP connections immediately; active requests drain
+    // while the background loops finish their current work.
+    void beginHttpDrain().catch(() => {});
+  },
+  onTimeout: () => {
+    try {
+      void Promise.resolve(app.stop(true)).catch(() => {});
+    } catch {
+      // Server may already be stopped.
+    }
+    try {
+      redis.disconnect();
+    } catch {
+      // Connection already closed.
+    }
+  },
+  setExitCode: (code) => {
+    process.exitCode = code;
+  },
+  forceExit,
+  steps: [
+    { name: "reconciler", run: () => reconciler?.stop() },
+    { name: "outbox", run: () => outboxDispatcher?.stop() },
+    { name: "http", run: beginHttpDrain },
+    { name: "redis", run: () => closeRedis(redis) },
+    { name: "postgres", run: () => client.end() },
+  ],
+});
+
+installShutdownSignals({ shutdown, log, forceExit });

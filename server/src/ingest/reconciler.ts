@@ -2,37 +2,87 @@ import { randomUUID } from "node:crypto";
 import type { StreamSessionStatus } from "../db/schema";
 import type { Db } from "../db/client";
 import type { ReconcilerLock } from "../media/lock";
-import type { MediaApi } from "../media/client";
+import type { MediaApi, MediaPublisherKicker } from "../media/client";
 import type { MediaOutputStore } from "../media/output-store";
+import type { MediaProgressStore } from "../media/progress-store";
 import type { MediaStore } from "../media/store";
 import {
   finalizeSession,
   listActiveSessions,
   listSessionsPendingBindingCleanup,
   markSessionBindingsCleaned,
+  markSessionDegraded,
   markSessionEnding,
   markSessionLive,
 } from "../streams/service";
+import type { WorkerLeaseInspector } from "../workers/lease";
 import { isValidMediaPath } from "./auth";
 
 const INGEST_STARTUP_GRACE_MS = 20_000;
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
+export const DEFAULT_INGEST_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_WORKER_LEASE_TTL_MS = 15_000;
+export const DEFAULT_WORKER_LEASE_GRACE_MS = 30_000;
+
+export type WorkerLeaseObservation =
+  | { state: "active" }
+  | { state: "absent"; lastSeenAt: Date | null };
 
 export type ReconciliationInput = {
   status: StreamSessionStatus;
   startedAt: Date;
   endingAt: Date | null;
+  lastEventAt?: Date | null;
   hasMediaBinding: boolean;
   mediaPathReady: boolean;
   now: Date;
   reconnectGraceMs?: number;
+  idleForMs?: number;
+  ingestIdleTimeoutMs?: number;
+  workerLease?: WorkerLeaseObservation;
+  workerLeaseTtlMs?: number;
+  workerLeaseGraceMs?: number;
 };
 
 export type ReconciliationPlan =
   | { action: "none" }
   | { action: "mark_live" }
   | { action: "mark_ending" }
-  | { action: "finalize"; status: "offline" | "errored"; error: string | null };
+  | {
+      action: "mark_degraded";
+      error: "worker_lease_expired" | "worker_lease_missing";
+    }
+  | {
+      action: "finalize";
+      status: "offline" | "errored";
+      error: string | null;
+      kickPublisher?: true;
+    };
+
+function planWorkerLeaseLoss(
+  input: ReconciliationInput,
+  lease: Extract<WorkerLeaseObservation, { state: "absent" }>,
+): ReconciliationPlan | null {
+  const ttlMs = input.workerLeaseTtlMs ?? DEFAULT_WORKER_LEASE_TTL_MS;
+  const graceMs = input.workerLeaseGraceMs ?? DEFAULT_WORKER_LEASE_GRACE_MS;
+
+  if (lease.lastSeenAt) {
+    const absentMs = input.now.getTime() - lease.lastSeenAt.getTime();
+    if (absentMs >= ttlMs + graceMs) {
+      return { action: "mark_degraded", error: "worker_lease_expired" };
+    }
+    return null;
+  }
+
+  const liveReference =
+    input.lastEventAt && input.lastEventAt.getTime() > input.startedAt.getTime()
+      ? input.lastEventAt
+      : input.startedAt;
+  if (input.now.getTime() - liveReference.getTime() >= graceMs) {
+    return { action: "mark_degraded", error: "worker_lease_missing" };
+  }
+  return null;
+}
 
 export function planSessionReconciliation(input: ReconciliationInput): ReconciliationPlan {
   if (input.status === "offline" || input.status === "errored") {
@@ -64,10 +114,23 @@ export function planSessionReconciliation(input: ReconciliationInput): Reconcili
   }
 
   if (input.status === "live" || input.status === "degraded") {
-    if (input.mediaPathReady) {
-      return { action: "none" };
+    if (!input.mediaPathReady) {
+      return { action: "mark_ending" };
     }
-    return { action: "mark_ending" };
+    const idleTimeoutMs =
+      input.ingestIdleTimeoutMs ?? DEFAULT_INGEST_IDLE_TIMEOUT_MS;
+    if (input.idleForMs !== undefined && input.idleForMs >= idleTimeoutMs) {
+      return {
+        action: "finalize",
+        status: "errored",
+        error: "ingest_idle",
+        kickPublisher: true,
+      };
+    }
+    if (input.status === "live" && input.workerLease?.state === "absent") {
+      return planWorkerLeaseLoss(input, input.workerLease) ?? { action: "none" };
+    }
+    return { action: "none" };
   }
 
   if (input.status === "ending") {
@@ -92,6 +155,7 @@ export type ReconcileServices = {
   listSessionsPendingBindingCleanup: typeof listSessionsPendingBindingCleanup;
   markSessionLive: typeof markSessionLive;
   markSessionEnding: typeof markSessionEnding;
+  markSessionDegraded: typeof markSessionDegraded;
   finalizeSession: typeof finalizeSession;
   markSessionBindingsCleaned: typeof markSessionBindingsCleaned;
 };
@@ -101,6 +165,7 @@ const defaultReconcileServices: ReconcileServices = {
   listSessionsPendingBindingCleanup,
   markSessionLive,
   markSessionEnding,
+  markSessionDegraded,
   finalizeSession,
   markSessionBindingsCleaned,
 };
@@ -111,8 +176,14 @@ export type ReconcileDeps = {
   mediaStore: MediaStore;
   mediaOutputStore?: MediaOutputStore;
   mediaApi: MediaApi;
+  mediaProgressStore: MediaProgressStore;
+  publisherKicker: MediaPublisherKicker;
+  workerLeaseStore: WorkerLeaseInspector;
   now?: () => Date;
   reconnectGraceMs?: number;
+  ingestIdleTimeoutMs: number;
+  workerLeaseTtlMs?: number;
+  workerLeaseGraceMs?: number;
   log?: (message: string, meta?: Record<string, unknown>) => void;
   services?: Partial<ReconcileServices>;
 };
@@ -121,6 +192,7 @@ export type ReconcileSummary = {
   checked: number;
   markedLive: number;
   markedEnding: number;
+  markedDegraded: number;
   finalized: number;
   cleanedBindings: number;
 };
@@ -152,6 +224,14 @@ async function cleanupSessionBindings(
       });
     }
   }
+  try {
+    await deps.mediaProgressStore.clearSessionProgress(sessionId);
+  } catch (error) {
+    deps.log?.("failed to clear media progress", {
+      sessionId,
+      name: error instanceof Error ? error.name : "unknown",
+    });
+  }
   if (ok) {
     try {
       await services.markSessionBindingsCleaned(deps.db, sessionId, now);
@@ -174,6 +254,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     checked: 0,
     markedLive: 0,
     markedEnding: 0,
+    markedDegraded: 0,
     finalized: 0,
     cleanedBindings: 0,
   };
@@ -203,20 +284,60 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
   // sessions untouched. Marking streams offline during a control-plane blip
   // would be worse than waiting one more cycle.
   const paths = await deps.mediaApi.listPaths();
-  const pathReady = new Map(paths.map((path) => [path.name, path.ready]));
+  const pathByName = new Map(paths.map((path) => [path.name, path]));
 
   for (const session of sessions) {
     summary.checked += 1;
     const mediaPath = await deps.mediaStore.getSessionMediaPath(session.id);
     const validBinding = mediaPath !== null && isValidMediaPath(mediaPath);
+    const boundPath = validBinding ? mediaPath : null;
+    const pathState = boundPath ? pathByName.get(boundPath) : undefined;
+    const mediaPathReady = pathState?.ready === true;
+
+    let idleForMs: number | undefined;
+    if (
+      mediaPathReady &&
+      pathState?.inboundBytes !== null &&
+      pathState?.inboundBytes !== undefined &&
+      (session.status === "live" || session.status === "degraded")
+    ) {
+      try {
+        const progress = await deps.mediaProgressStore.observe({
+          sessionId: session.id,
+          inboundBytes: pathState.inboundBytes,
+          now,
+        });
+        idleForMs = Math.max(0, now.getTime() - progress.lastAdvancedAt.getTime());
+      } catch (error) {
+        // Do not guess that a stream is idle when progress tracking is
+        // unavailable; other lifecycle checks still run.
+        deps.log?.("failed to observe media progress", {
+          sessionId: session.id,
+          name: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }
+
+    const lease = await deps.workerLeaseStore.inspect(session.id);
+    const leaseMatchesSession =
+      lease.state === "active" && lease.attempt === session.attempt;
+    const workerLease: WorkerLeaseObservation = leaseMatchesSession
+      ? { state: "active" }
+      : { state: "absent", lastSeenAt: lease.lastSeenAt };
     const plan = planSessionReconciliation({
       status: session.status,
       startedAt: session.startedAt,
       endingAt: session.endingAt,
+      lastEventAt: session.lastEventAt,
       hasMediaBinding: validBinding,
-      mediaPathReady: validBinding ? pathReady.get(mediaPath) === true : false,
+      mediaPathReady,
       now,
       reconnectGraceMs: deps.reconnectGraceMs,
+      idleForMs,
+      ingestIdleTimeoutMs: deps.ingestIdleTimeoutMs,
+      workerLease,
+      workerLeaseTtlMs: deps.workerLeaseTtlMs,
+      workerLeaseGraceMs: deps.workerLeaseGraceMs,
     });
 
     if (plan.action === "mark_live") {
@@ -233,7 +354,42 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
       continue;
     }
 
+    if (plan.action === "mark_degraded") {
+      if (
+        await services.markSessionDegraded(deps.db, session.id, plan.error, {
+          attempt: session.attempt,
+        })
+      ) {
+        summary.markedDegraded += 1;
+      }
+      continue;
+    }
+
     if (plan.action === "finalize") {
+      if (plan.kickPublisher) {
+        if (!boundPath) continue;
+        let kicked = false;
+        try {
+          const kick = await deps.publisherKicker.kickPublishers(boundPath);
+          if (kick.failed > 0) {
+            deps.log?.("failed to kick idle publisher", {
+              sessionId: session.id,
+              matched: kick.matched,
+              failed: kick.failed,
+            });
+          } else {
+            kicked = true;
+          }
+        } catch (error) {
+          deps.log?.("failed to kick idle publisher", {
+            sessionId: session.id,
+            name: error instanceof Error ? error.name : "unknown",
+          });
+        }
+        // Keep the session active until the publisher is gone, so a new
+        // session cannot bind to the same still-live MediaMTX path.
+        if (!kicked) continue;
+      }
       const expected =
         session.status === "ending"
           ? { status: session.status, endingAt: session.endingAt }
@@ -268,9 +424,15 @@ export function startReconciler({
   mediaStore,
   mediaOutputStore,
   mediaApi,
+  mediaProgressStore,
+  publisherKicker,
+  workerLeaseStore,
   lock,
   intervalMs,
   reconnectGraceMs,
+  ingestIdleTimeoutMs,
+  workerLeaseTtlMs,
+  workerLeaseGraceMs,
   now,
   log = () => {},
 }: {
@@ -279,9 +441,15 @@ export function startReconciler({
   mediaStore: MediaStore;
   mediaOutputStore?: MediaOutputStore;
   mediaApi: MediaApi;
+  mediaProgressStore: MediaProgressStore;
+  publisherKicker: MediaPublisherKicker;
+  workerLeaseStore: WorkerLeaseInspector;
   lock: ReconcilerLock;
   intervalMs: number;
   reconnectGraceMs?: number;
+  ingestIdleTimeoutMs: number;
+  workerLeaseTtlMs?: number;
+  workerLeaseGraceMs?: number;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
 }): ReconcilerHandle {
@@ -310,12 +478,19 @@ export function startReconciler({
           mediaStore,
           mediaOutputStore,
           mediaApi,
+          mediaProgressStore,
+          publisherKicker,
+          workerLeaseStore,
           now,
           reconnectGraceMs,
+          ingestIdleTimeoutMs,
+          workerLeaseTtlMs,
+          workerLeaseGraceMs,
         });
         if (
           summary.markedLive > 0 ||
           summary.markedEnding > 0 ||
+          summary.markedDegraded > 0 ||
           summary.finalized > 0 ||
           summary.cleanedBindings > 0
         ) {

@@ -107,15 +107,19 @@ services:
       PUBLIC_HLS_BASE_URL: ${PUBLIC_HLS_BASE_URL:-http://localhost:8080/hls}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       MEDIA_HOOK_SECRET: ${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+      MEDIA_EVENT_SECRET: ${MEDIA_EVENT_SECRET:?MEDIA_EVENT_SECRET is required}
+      MEDIA_EVENT_REPLAY_WINDOW_MS: ${MEDIA_EVENT_REPLAY_WINDOW_MS:-60000}
       MEDIA_API_URL: http://media-dev:9997
       MEDIA_NODE_ID: media-dev
       RUN_RECONCILER: "true"
       RECONCILER_INTERVAL_MS: ${RECONCILER_INTERVAL_MS:-2000}
       RECONNECT_GRACE_MS: ${RECONNECT_GRACE_MS:-15000}
+      INGEST_IDLE_TIMEOUT_MS: ${INGEST_IDLE_TIMEOUT_MS:-30000}
       OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-1000}
       RUN_OUTBOX_DISPATCHER: "true"
       WORKER_HOOK_SECRET: ${WORKER_HOOK_SECRET:?WORKER_HOOK_SECRET is required}
       WORKER_LEASE_TTL_MS: ${WORKER_LEASE_TTL_MS:-15000}
+      WORKER_LEASE_GRACE_MS: ${WORKER_LEASE_GRACE_MS:-30000}
     volumes:
       - type: bind
         source: ./server
@@ -145,7 +149,10 @@ services:
 
   media-dev:
     profiles: ["dev"]
-    image: bluenviron/mediamtx:1.23.0
+    build:
+      context: ./media
+      dockerfile: Dockerfile
+      target: production
     init: true
     restart: unless-stopped
     stop_grace_period: 20s
@@ -156,6 +163,8 @@ services:
       - "127.0.0.1:${DEV_MEDIA_SRT_PORT:-8890}:8890/udp"
     environment:
       MTX_AUTHHTTPADDRESS: http://backend-dev:8000/internal/mediamtx/auth?secret=${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+      MEDIA_EVENT_URL: http://backend-dev:8000/internal/hooks/ingest
+      MEDIA_EVENT_SECRET: ${MEDIA_EVENT_SECRET:?MEDIA_EVENT_SECRET is required}
     volumes:
       - type: bind
         source: ./media/mediamtx.yml
@@ -314,15 +323,19 @@ services:
       PUBLIC_HLS_BASE_URL: ${PROD_PUBLIC_HLS_BASE_URL:-http://localhost:8081/hls}
       CORS_ORIGINS: ${PROD_CORS_ORIGINS:-http://localhost:3001}
       MEDIA_HOOK_SECRET: ${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+      MEDIA_EVENT_SECRET: ${MEDIA_EVENT_SECRET:?MEDIA_EVENT_SECRET is required}
+      MEDIA_EVENT_REPLAY_WINDOW_MS: ${MEDIA_EVENT_REPLAY_WINDOW_MS:-60000}
       MEDIA_API_URL: http://media-prod:9997
       MEDIA_NODE_ID: media-prod
       RUN_RECONCILER: "true"
       RECONCILER_INTERVAL_MS: ${RECONCILER_INTERVAL_MS:-2000}
       RECONNECT_GRACE_MS: ${RECONNECT_GRACE_MS:-15000}
+      INGEST_IDLE_TIMEOUT_MS: ${INGEST_IDLE_TIMEOUT_MS:-30000}
       OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-1000}
       RUN_OUTBOX_DISPATCHER: "true"
       WORKER_HOOK_SECRET: ${WORKER_HOOK_SECRET:?WORKER_HOOK_SECRET is required}
       WORKER_LEASE_TTL_MS: ${WORKER_LEASE_TTL_MS:-15000}
+      WORKER_LEASE_GRACE_MS: ${WORKER_LEASE_GRACE_MS:-30000}
     depends_on:
       postgres:
         condition: service_healthy
@@ -351,7 +364,10 @@ services:
 
   media-prod:
     profiles: ["prod"]
-    image: bluenviron/mediamtx:1.23.0
+    build:
+      context: ./media
+      dockerfile: Dockerfile
+      target: production
     init: true
     restart: unless-stopped
     stop_grace_period: 20s
@@ -360,6 +376,8 @@ services:
       - "127.0.0.1:${PROD_MEDIA_SRT_PORT:-8891}:8890/udp"
     environment:
       MTX_AUTHHTTPADDRESS: http://backend-prod:8000/internal/mediamtx/auth?secret=${MEDIA_HOOK_SECRET:?MEDIA_HOOK_SECRET is required}
+      MEDIA_EVENT_URL: http://backend-prod:8000/internal/hooks/ingest
+      MEDIA_EVENT_SECRET: ${MEDIA_EVENT_SECRET:?MEDIA_EVENT_SECRET is required}
     volumes:
       - type: bind
         source: ./media/mediamtx.yml

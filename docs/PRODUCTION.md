@@ -207,7 +207,10 @@ source-quality passthrough. It validates the full lifecycle without a worker:
   `OUTPUT_TTL_SECONDS` while it owns the lease (including the prior run's
   binding during a restart before the new run publishes), aborting
   `lease_lost` if the Lua ownership CAS rejects the refresh. Transient refresh
-  failures log bounded metadata and retry on the next refresh interval.
+  failures log bounded metadata and retry with short bounded backoff (`1s`
+  base, doubling, capped at `30s` or the normal refresh interval); skipped
+  lease renewals also retry on that schedule, and a successful refresh
+  restores the normal cadence.
 - `POST /internal/workers/release` with the same token deletes the lease;
   stale tokens return `409 lease_lost`.
 - `POST /internal/workers/status` with the same token plus

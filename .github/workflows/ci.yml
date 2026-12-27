@@ -23,22 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check shell script syntax
-        run: |
-          find . -path '*/node_modules' -prune -o -type f -name '*.sh' -print0 \
-            | xargs -0 -r -n1 sh -n
-
-      - name: Validate Compose config
-        env:
-          POSTGRES_DB: streamingapp
-          POSTGRES_USER: streamingapp
-          POSTGRES_PASSWORD: ci-postgres-password
-          REDIS_PASSWORD: ci-redis-password
-          MEDIA_HOOK_SECRET: ci-media-hook-secret-0123456789abcdef
-          MEDIA_EVENT_SECRET: ci-media-event-secret-0123456789abcdef
-          WORKER_HOOK_SECRET: ci-worker-secret-0123456789
-          PLAYBACK_TOKEN_SECRET: ci-playback-secret-0123456789
-        run: docker compose --profile dev --profile prod config --quiet
+      - name: Validate shell scripts and Compose config
+        run: make validate
 
   client:
     name: Client

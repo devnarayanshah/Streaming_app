@@ -122,7 +122,7 @@ make dev-down      # stop just the dev profile
 make prod-down     # stop just the prod profile
 make down          # stop everything, keep data
 make clean         # stop everything and delete volumes (DB + deps)
-make validate      # check shell script syntax and Compose config
+make validate      # shell syntax + Compose config (placeholder env if unset)
 ```
 
 > The app services are behind Compose profiles, so a bare `docker compose up`
@@ -176,7 +176,7 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `POSTGRES_USER` | yes | — | Database user |
 | `POSTGRES_PASSWORD` | yes | — | Database password |
 | `REDIS_PASSWORD` | yes | — | Redis `requirepass` value |
-| `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL |
+| `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL; the hook also requires a private-network peer |
 | `MEDIA_EVENT_SECRET` | yes | — | Shared HMAC secret for signed MediaMTX lifecycle events (min 32 chars) |
 | `MEDIA_EVENT_REPLAY_WINDOW_MS` | no | `60000` | Signed hook timestamp replay window (1000–300000 ms) |
 | `MEDIA_EVENT_TIMEOUT_SECONDS` | no | `3` | MediaMTX shipper per-attempt `wget` timeout in seconds |
@@ -417,7 +417,7 @@ origin.
 | `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), approximate `viewerCount` (`null` if presence lookup fails), active session, renditions |
 | `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or a live session's `url` (worker `master.m3u8` when the output binding is active, otherwise `index.m3u8`), `expiresAt` ISO timestamp, and session-bound `token` |
 | `POST` | `/api/streams/:id/viewers/heartbeat` | Body `{"viewerId":"<uuid>"}`; records a viewer heartbeat while the stream is live/degraded and returns `{"ok":true,"viewerCount":N}` |
-| `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (publish key validation, private-IP rules) |
+| `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (shared secret + private-network peer, publish key validation, private-IP rules) |
 | `POST` | `/internal/hooks/ingest` | Signed lifecycle events from MediaMTX (`x-event-timestamp` + `x-event-signature`, idempotent by `eventId`) |
 | `POST` | `/internal/workers/lease` | Acquire/renew an idempotent worker lease for a session/attempt; returns a fencing token |
 | `POST` | `/internal/workers/heartbeat` | Renew a worker lease; stale fencing tokens return `409 lease_lost` |
@@ -655,7 +655,9 @@ same stream and writes actual HLS:
   While the worker holds the lease it refreshes the binding TTL every third of
   `OUTPUT_TTL_SECONDS` (including the previous run's binding while a restarted
   run has not published yet), aborting `lease_lost` if the CAS rejects the
-  refresh and logging bounded warnings on transient failures.
+  refresh. Transient failures and skipped lease renewals retry with short
+  bounded backoff (`1s` base, doubling, capped at `30s` or the refresh
+  interval); a successful refresh restores the normal cadence.
 - Restarts failed FFmpeg processes in a new run directory with bounded
   exponential backoff, releases the lease and clears an owned output binding on
   permanent failure, and uses a periodic sweeper to remove expired segments,
@@ -733,7 +735,8 @@ docker compose --profile dev exec redis \
 Live Redis state: `hls:session:<sessionId>` (internal ingest path, 7-day TTL
 refreshed by the reconciler for active valid bindings),
 `hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL
-refreshed by the lease-owning worker every third of `OUTPUT_TTL_SECONDS`),
+refreshed by the lease-owning worker every third of `OUTPUT_TTL_SECONDS`,
+with short bounded retries on transient failures),
 `ingest:progress:<sessionId>` (MediaMTX inbound byte counter and last
 advancement timestamp for idle-publisher detection, 24h refreshed TTL),
 `reconciler:stream-sessions:<mediaNodeId>` (compare-and-expire reconciler lock,
@@ -939,9 +942,9 @@ codecs, queue, storage, LL-HLS) are in
 One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
 every push, pull request, and manual dispatch:
 
-- **Validate** — shell script syntax (`sh -n`) and
-  `docker compose --profile dev --profile prod config --quiet`; all other jobs
-  depend on it
+- **Validate** — `make validate` runs shell script syntax (`sh -n`) and
+  `docker compose --profile dev --profile prod config --quiet` (using
+  placeholder values for unset required env vars); all other jobs depend on it
 - **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
 - **Server** — install, `bun run typecheck`, `bun test`, start the API with
   smoke-test env and check `/health`

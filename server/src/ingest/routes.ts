@@ -48,7 +48,11 @@ export function ingestRoutes({
     });
 
   return new Elysia()
-    .post("/internal/mediamtx/auth", async ({ request, body, status }) => {
+    .post("/internal/mediamtx/auth", async ({ request, server, body, status }) => {
+      if (!isAllowedPrivatePeer(requestRemoteAddress(server, request))) {
+        return status(403, errorBody("forbidden", "Forbidden"));
+      }
+
       const secret = new URL(request.url).searchParams.get("secret");
       if (!secretsEqual(secret, config.mediaHookSecret)) {
         return status(403, errorBody("forbidden", "Forbidden"));

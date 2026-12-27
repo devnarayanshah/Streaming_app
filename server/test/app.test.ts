@@ -249,6 +249,44 @@ describe("app", () => {
     expect(publicRead.status).toBe(403);
   });
 
+  test("rejects the MediaMTX auth hook from public peers even with the secret", async () => {
+    const app = appWithDb();
+    const url = `http://localhost/internal/mediamtx/auth?secret=${hookSecret}`;
+    const payload = JSON.stringify({
+      action: "read",
+      path: "live/sk_live_test",
+      ip: "172.18.0.5",
+    });
+    const withPeer = (address: string) => {
+      (app as unknown as { server: unknown }).server = {
+        requestIP: () => ({ address }),
+      };
+    };
+
+    withPeer("203.0.113.10");
+    const denied = await app.handle(
+      new Request(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: payload,
+      }),
+    );
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({
+      error: { code: "forbidden", message: "Forbidden" },
+    });
+
+    withPeer("172.18.0.3");
+    const allowed = await app.handle(
+      new Request(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: payload,
+      }),
+    );
+    expect(allowed.status).toBe(200);
+  });
+
   test("rejects invalid MediaMTX auth payloads", async () => {
     const app = appWithDb();
     const response = await app.handle(

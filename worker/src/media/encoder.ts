@@ -191,6 +191,11 @@ export type EncodeSessionResult =
       lastPublishedRun: number | null;
     };
 
+// Retry failed binding refreshes quickly with bounded backoff instead of
+// waiting a full refresh interval, which could let the binding expire.
+const BINDING_REFRESH_RETRY_MIN_MS = 1000;
+const BINDING_REFRESH_RETRY_MAX_MS = 30_000;
+
 export type EncoderSupervisorDeps = {
   config: WorkerConfig;
   redis: Redis;
@@ -228,7 +233,8 @@ export async function superviseEncoding(
   let maxRun = runs.reduce((highest, run) => Math.max(highest, run.run), 0);
   let failures = 0;
   let lastPublishedRun: number | null = null;
-  let lastBindingRefreshAt = 0;
+  let nextBindingRefreshAt = 0;
+  let bindingRetryDelayMs = BINDING_REFRESH_RETRY_MIN_MS;
   let runCount = 0;
   const now = deps.now ?? Date.now;
   // Refresh the output binding well before its TTL expires so a long-running
@@ -237,6 +243,20 @@ export async function superviseEncoding(
     1000,
     Math.floor((config.outputTtlSeconds * 1000) / 3),
   );
+
+  const markBindingRefreshed = () => {
+    nextBindingRefreshAt = now() + outputRefreshIntervalMs;
+    bindingRetryDelayMs = BINDING_REFRESH_RETRY_MIN_MS;
+  };
+
+  const scheduleBindingRefreshRetry = () => {
+    const delay = Math.min(outputRefreshIntervalMs, bindingRetryDelayMs);
+    nextBindingRefreshAt = now() + delay;
+    bindingRetryDelayMs = Math.min(
+      BINDING_REFRESH_RETRY_MAX_MS,
+      bindingRetryDelayMs * 2,
+    );
+  };
 
   const executeRun = async (run: number): Promise<ExecuteRunOutcome> => {
     const runPath = join(sessionDir(config.hlsRoot, sessionId), String(run));
@@ -327,7 +347,7 @@ export async function superviseEncoding(
 
       lastPublishedSignature = signature;
       lastPublishedRun = run;
-      lastBindingRefreshAt = now();
+      markBindingRefreshed();
       logger.info("master playlist published", {
         sessionId,
         attempt,
@@ -339,14 +359,15 @@ export async function superviseEncoding(
     const refreshOutputBinding = async (): Promise<void> => {
       const runToKeep = lastPublishedRun;
       if (runToKeep === null) return;
-      const checkedAt = now();
-      if (checkedAt - lastBindingRefreshAt < outputRefreshIntervalMs) return;
-      // Rate-limit attempts (including skipped renewals) to the refresh
-      // interval so a transient API/Redis problem does not hammer per tick.
-      lastBindingRefreshAt = checkedAt;
+      if (now() < nextBindingRefreshAt) return;
 
       const fresh = await leaseKeeper.ensureFreshForPublish();
-      if (!fresh || pollStop.signal.aborted || control.signal.aborted) return;
+      if (!fresh || pollStop.signal.aborted || control.signal.aborted) {
+        if (!pollStop.signal.aborted && !control.signal.aborted) {
+          scheduleBindingRefreshRetry();
+        }
+        return;
+      }
 
       try {
         const bound = await publishOutputBinding(deps.redis, {
@@ -365,7 +386,9 @@ export async function superviseEncoding(
             fence: lease.fence,
           });
           control.abort("lease_lost");
+          return;
         }
+        markBindingRefreshed();
       } catch (error) {
         logger.warn("output binding refresh failed; will retry", {
           sessionId,
@@ -373,6 +396,7 @@ export async function superviseEncoding(
           run: runToKeep,
           errorName: error instanceof Error ? error.name : "unknown",
         });
+        scheduleBindingRefreshRetry();
       }
     };
 

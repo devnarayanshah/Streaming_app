@@ -49,9 +49,10 @@ private network.
 | Low-latency later | **LL-HLS**, maybe **WebRTC** | LL-HLS first (2–5s). WebRTC only if sub-second interactivity is a requirement. FFmpeg's HLS muxer does not emit spec-compliant LL-HLS; that phase needs a packager/remux path (MediaMTX/OvenMediaEngine or a dedicated packager). |
 
 Worker reads from MediaMTX also hit the auth hook (`action=read`). The Phase 1
-auth hook allows reads, API, and metrics only from private IP ranges and denies
-playback/pprof/UI; keep MediaMTX's RTSP/API/metrics ports off the public
-network and never open unauthenticated reads to the public.
+auth hook requires a private-network peer plus its query secret, allows reads,
+API, and metrics only from private IP ranges, and denies playback/pprof/UI;
+keep MediaMTX's RTSP/API/metrics ports off the public network and never open
+unauthenticated reads to the public.
 
 ## Codecs and output settings
 
@@ -214,8 +215,11 @@ Notes:
   the current lease owner/attempt/fence. While it keeps the lease the worker
   refreshes that binding's TTL every third of `OUTPUT_TTL_SECONDS` (also
   keeping the previous run's binding alive while a restarted run has not
-  published yet); a rejected refresh aborts `lease_lost`, and a transient
-  failure logs a bounded warning and retries on the next refresh interval.
+  published yet); a rejected refresh aborts `lease_lost`, and transient
+  failures log a bounded warning and retry with short bounded backoff (`1s`
+  base, doubling, capped at `30s` or the refresh interval). Skipped refreshes
+  when lease renewal is unavailable retry on the same backoff schedule, and a
+  successful refresh restores the normal refresh cadence.
   Session finalization and key revocation delete `worker:lease:<session_id>`
   before removing Redis bindings, so a late worker publish/refresh CAS cannot
   recreate a cleaned binding; a lease deletion failure keeps cleanup pending
@@ -269,8 +273,9 @@ Implemented origin (`origin/`) behavior:
   traversal, no dotfiles); return 404 for unknown/ended sessions and bad paths.
 - Health checks are `GET`/`HEAD` only (`405` with `Allow` for other methods);
   `/health` returns `{"status":"ok"}` without a DB dependency.
-- `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`; `video/mp4` for
-  `.m4s`/`.mp4`; `video/iso.segment` is acceptable for segment files.
+- `Content-Type: application/vnd.apple.mpegurl` for `.m3u8`,
+  `video/iso.segment` for `.m4s`, `video/mp4` for `.mp4`, and `video/mp2t`
+  for `.ts`.
 - Only `GET`, `HEAD`, `OPTIONS` for media, plus `POST` on
   `/hls/<sessionId>/token` for playback-cookie exchange; no autoindex, no
   directory listing; serve only the `/hls` root.
@@ -663,9 +668,11 @@ Worker behavior in `worker/src/`:
       lease renewal via Lua CAS on owner/attempt/fence; stale ownership cannot
       overwrite or clear a newer worker's binding, and the lease-owning worker
       refreshes the binding TTL every third of `OUTPUT_TTL_SECONDS` (including
-      the prior run while a restarted run has not published yet). Finalization
-      and key revocation delete `worker:lease:<sessionId>` before Redis
-      bindings so a late worker publish/refresh CAS cannot recreate them.
+      the prior run while a restarted run has not published yet), retrying
+      transient/skipped refreshes with bounded backoff instead of waiting a
+      full interval. Finalization and key revocation delete
+      `worker:lease:<sessionId>` before Redis bindings so a late worker
+      publish/refresh CAS cannot recreate them.
 - [x] Sweeper removes expired segments, old runs, inactive session dirs, and
       stale temp files, and enforces the disk watermark (unit-tested).
 - [ ] FFmpeg killed with `SIGKILL`: supervisor restarts in a new run

@@ -204,9 +204,10 @@ worker ladder; never run both HLS outputs on one path.
    `hls:output:<sessionId>` binding TTL every third of `OUTPUT_TTL_SECONDS`
    while it owns the lease (including the prior run's binding while a
    restarted run has not published), aborting `lease_lost` if the ownership CAS
-   rejects the refresh. A worker resolves the internal
-   path from `hls:session:<sessionId>` and a fake worker exercises the full
-   job/lease/ACK loop.
+   rejects the refresh; transient failures and skipped lease renewals retry
+   with short bounded backoff instead of waiting a full refresh interval. A
+   worker resolves the internal path from `hls:session:<sessionId>` and a fake
+   worker exercises the full job/lease/ACK loop.
 6. The origin service (`origin/`) serves `/hls/<sessionId>/<file>` by reading
    the Redis mapping and then the shared HLS volume. The viewer URL is
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8`; it never contains the stream
@@ -361,9 +362,9 @@ Redis keys (examples, namespaced):
 
 Request bodies are capped at 16 KiB (`MAX_REQUEST_BODY_BYTES`; the production
 server also passes this to Bun as `maxRequestBodySize`). `/internal/*` endpoints
-live only on the private network. The auth hook
-requires the `MEDIA_HOOK_SECRET` query secret and enforces publish key checks
-and private-IP checks per action. The worker lease endpoints require the
+live only on the private network. The auth hook requires a private-network peer
+and the `MEDIA_HOOK_SECRET` query secret, and enforces publish key checks and
+private-IP checks per action. The worker lease endpoints require the
 `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a private peer address;
 acquire rejects missing/non-active sessions, attempt mismatches, and lease
 conflicts, heartbeat/release reject stale fencing tokens as `lease_lost`, and

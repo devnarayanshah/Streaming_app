@@ -533,7 +533,7 @@ Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 cd worker
 bun install
 bun run start                 # or: bun run dev
-bun run typecheck && bun test # 126 tests including real-FFmpeg integration
+bun run typecheck && bun test # includes real-FFmpeg integration tests
 ```
 
 Worker behavior in `worker/src/`:

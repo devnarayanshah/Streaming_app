@@ -348,7 +348,10 @@ export function createHandler(
     const headers = new Headers({
       ...cors,
       "content-type": contentTypeFor(parsed.file),
-      "cache-control": cacheControlFor(parsed.file, { workerOutput }),
+      "cache-control": cacheControlFor(parsed.file, {
+        workerOutput,
+        authenticated: options.playbackAuth !== undefined,
+      }),
       "accept-ranges": "bytes",
     });
 

@@ -5,7 +5,7 @@ import type { ReconcilerLock } from "../media/lock";
 import type { MediaApi, MediaPublisherKicker } from "../media/client";
 import type { MediaOutputStore } from "../media/output-store";
 import type { MediaProgressStore } from "../media/progress-store";
-import type { MediaStore } from "../media/store";
+import { SESSION_MEDIA_TTL_SECONDS, type MediaStore } from "../media/store";
 import {
   finalizeSession,
   listActiveSessions,
@@ -301,6 +301,21 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     summary.checked += 1;
     const mediaPath = await deps.mediaStore.getSessionMediaPath(session.id);
     const validBinding = mediaPath !== null && isValidMediaPath(mediaPath);
+    // Keep long-running sessions addressable past the initial binding TTL.
+    // EXPIRE is non-creating, so this never races cleanup into a stale key.
+    if (validBinding) {
+      try {
+        await deps.mediaStore.refreshSessionMediaPath(
+          session.id,
+          SESSION_MEDIA_TTL_SECONDS,
+        );
+      } catch (error) {
+        deps.log?.("failed to refresh media binding", {
+          sessionId: session.id,
+          name: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }
     const boundPath = validBinding ? mediaPath : null;
     const pathState = boundPath ? pathByName.get(boundPath) : undefined;
     const mediaPathReady = pathState?.ready === true;

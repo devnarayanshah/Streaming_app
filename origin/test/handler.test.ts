@@ -372,6 +372,42 @@ describe("playback auth origin flow", () => {
       "no-cache, no-store, must-revalidate",
     );
     expect(await playlist.text()).toBe(playlistBody);
+
+    const segment = await handler(
+      new Request(`http://origin.test/hls/${authSessionId}/abc_video_seg0.mp4`, {
+        headers: { origin: "https://app.example", cookie: `hls_playback=${authToken}` },
+      }),
+    );
+    expect(segment.status).toBe(200);
+    expect(segment.headers.get("cache-control")).toBe("private, max-age=300");
+
+    const workerHandler = createHandler({
+      hlsRoot: root,
+      corsOrigins: ["https://app.example"],
+      async getMediaPath() {
+        return null;
+      },
+      async getOutputPath(requestedSessionId) {
+        return requestedSessionId === workerSessionId
+          ? `worker/${workerSessionId}/2`
+          : null;
+      },
+      playbackAuth: { secret: authSecret, now: () => authNowMs },
+    });
+    const workerSegment = await workerHandler(
+      new Request(
+        `http://origin.test/hls/${workerSessionId}/2/0/seg_000000.m4s`,
+        {
+          headers: {
+            cookie: `hls_playback=${mint({ sid: workerSessionId })}`,
+          },
+        },
+      ),
+    );
+    expect(workerSegment.status).toBe(200);
+    expect(workerSegment.headers.get("cache-control")).toBe(
+      "private, max-age=31536000, immutable",
+    );
   });
 
   test("does not leak token details in rejection responses", async () => {

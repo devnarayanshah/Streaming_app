@@ -16,7 +16,7 @@ player details for the first milestone are in [LIVE-PIPELINE.md](LIVE-PIPELINE.m
 - **Existing live playback does not depend on the control plane.** If the API
   or Postgres goes down, viewers already watching keep watching and active
   media processes keep running. A short Redis outage is bridged by the
-  origin's bounded in-memory mapping cache; longer outages stop new
+  origin's bounded in-memory LRU mapping cache; longer outages stop new
   authorization and reconciliation. Starting a new stream, a new worker, or an
   encoder reconnect needs the control plane (auth hook/outbox/queue). The
   control plane is eventually consistent and repairs itself.
@@ -135,7 +135,11 @@ worker ladder; never run both HLS outputs on one path.
    active key ID into session creation and re-checks it under the channel-row
    lock, serializing publish with rotation/revocation. After writing the Redis
    binding it verifies the session is still active and removes the binding and
-   rejects with `401` if revocation won the race. If the channel's active
+   rejects with `401` if revocation won the race. The reconciler refreshes the
+   `hls:session` TTL for active sessions with a valid binding via a non-creating
+   Redis `EXPIRE`, so streams longer than 7 days stay addressable and a refresh
+   racing cleanup cannot recreate a deleted key; refresh failures log only the
+   session ID and error name. If the channel's active
    session is `ending` and its disconnect is still inside
    `RECONNECT_GRACE_MS`, the API locks the active session row `FOR UPDATE` and
    resumes that same session instead of rejecting the reconnect, refreshing
@@ -173,7 +177,9 @@ worker ladder; never run both HLS outputs on one path.
    then finalizes the session `errored` with `ingest_idle` (a kick exception
    or non-zero failure count leaves the session active for retry next tick).
    Missing byte counts or progress-store read errors are logged with bounded
-   metadata and never trigger idle finalization. Finalized sessions whose
+   metadata and never trigger idle finalization. The reconciler also extends
+   active valid bindings' TTL with a non-creating `EXPIRE` (failures are logged
+   with bounded metadata and do not stop reconciliation). Finalized sessions whose
    Redis bindings; cleanup deletes `worker:lease:<sessionId>` before the
    bindings so a late worker publish/refresh CAS cannot recreate them. A
    failed lease deletion keeps cleanup pending and is retried on later passes
@@ -205,15 +211,20 @@ worker ladder; never run both HLS outputs on one path.
    `<PUBLIC_HLS_BASE_URL>/<sessionId>/index.m3u8`; it never contains the stream
    key. The origin validates the session UUID and file name, supports GET,
    HEAD, OPTIONS, CORS allowlist, and single byte ranges, and sets no-store
-   headers on playlists/errors and short caching on segments. It always sends
+   headers on playlists/errors. Segment caching is short for Phase 1 and long
+   immutable for worker output; in the configured cookie-auth mode segments are
+   `private` so shared caches do not retain session-gated media (the helper
+   falls back to `public` only without playback auth). It always sends
    `Vary: Origin` because CORS headers depend on Origin; worker paths are
    served only for the validated output binding's run (or the run referenced by
    current `master.m3u8` during a swap), and output lookup failures fall back
    to the Phase 1 media binding instead of returning 503 prematurely. It
-   caches the
-   last valid mapping for a bounded stale window so a brief Redis blip does
-   not interrupt active playback, while still re-checking Redis on every
-   request when healthy. When `PLAYBACK_TOKEN_SECRET` is configured (required),
+   caches the last valid mapping for a bounded stale window so a brief Redis
+   blip does not interrupt active playback, while still re-checking Redis on
+   every request when healthy. The cache is a bounded LRU: successful lookups
+   and stale-window hits both update recency, but stale-window hits never
+   extend the stale window. When `PLAYBACK_TOKEN_SECRET` is configured
+   (required),
    the origin exchanges a valid API-minted token at
    `POST /hls/<sessionId>/token` for an `HttpOnly` cookie scoped to
    `/hls/<sessionId>` (`SameSite` configurable, optional `Secure`), and rejects
@@ -314,7 +325,7 @@ segments or manifests in the database.
 
 Redis keys (examples, namespaced):
 
-- `hls:session:{session_id}` — maps a public session to MediaMTX's internal `live/<key>` path (TTL; deleted when the session ends)
+- `hls:session:{session_id}` — maps a public session to MediaMTX's internal `live/<key>` path (7-day TTL refreshed by the reconciler for active valid bindings via non-creating `EXPIRE`; deleted when the session ends)
 - `ingest:progress:{session_id}` — hash `{ bytes, advancedAt }` tracking MediaMTX path inbound bytes and last progress time (24h TTL refreshed per observation) for reconciler idle-publisher detection; any byte change, including reset to 0, updates `advancedAt`; cleared best-effort with session bindings
 - `reconciler:stream-sessions:{media_node_id}` — compare-and-expire lease (refreshed every third of its TTL during a running tick) so one API replica per media node reconciles at a time
 - `live:session:{id}` — live state cache with TTL (later)
@@ -499,7 +510,7 @@ hardware:
 |---|---|
 | API down | Existing playback keeps running (origin needs only Redis + disk); new publishes/reconnects fail auth, no new jobs start, playback info unavailable; reconcile when back |
 | Postgres down | Control plane degrades; existing media path unaffected; new auth/state changes fail; reconcile when back |
-| Redis down | Origin serves active playback from its bounded local mapping cache; new auth bindings fail, reconciler pauses, queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
+| Redis down | Origin serves active playback from its bounded local LRU mapping cache; new auth bindings fail, reconciler pauses, queue/presence impacted; workers finish current leased sessions; outbox holds new jobs until Redis returns |
 | MediaMTX/ingest node down | Publishers drop and must reconnect to an available node; workers see input failure and retry/degrade |
 | Worker/FFmpeg crash | Supervisor restarts into a new attempt with backoff/master swap; a terminal failure report marks the session `degraded` while the lease is held; otherwise the reconciler sees the lease absent after TTL + grace and marks the live session `degraded`; alert |
 | Media node (worker+origin) down | Session ends/restarts on another media node with a new path; playback info updates; players reload |
@@ -594,7 +605,9 @@ should become an integration test or a runbook item as the feature lands.
 - Playlist caching: short TTL for playlists/master, immutable session/attempt
   segment paths; LL-HLS blocking reload semantics if we add LL-HLS. Phase 1
   serves playlists with `no-store` and segments with `max-age=300`; Phase 2
-  session/attempt paths can use long immutable caching.
+  session/attempt paths can use long immutable caching. With cookie playback
+  auth (required in production), segment responses are `private` so shared
+  caches do not store gated media; browser-private caching still applies.
 - Segment 404/race during start/end: retry, keep window + retention margin,
   return proper 404 after eviction.
 - CORS/preflight, correct `Content-Type` for `.m3u8`/`.m4s`, `playsInline` on

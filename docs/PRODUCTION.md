@@ -116,11 +116,14 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    row `FOR UPDATE` and resumes it (refreshing `ending_at` only while the row
    is still `ending` with the locked timestamp, so a concurrent lifecycle
    transition wins) instead of returning `409`. It stores
-   `hls:session:<sessionId> -> live/<key>` in Redis with a TTL and then
+   `hls:session:<sessionId> -> live/<key>` in Redis with a 7-day TTL and then
    re-checks that the session is still active; if revocation won the race, it
-   deletes the new binding and rejects with `401`. If the Redis write fails a
-   brand-new session is finalized `errored` and the publish gets `503` (a
-   resumed session is not aborted mid-reconnect).
+   deletes the new binding and rejects with `401`. The reconciler refreshes
+   that TTL for active sessions with a valid binding via a non-creating Redis
+   `EXPIRE` (so long streams stay addressable and refresh cannot recreate a
+   cleaned key) and logs failures with only session ID and error name. If the
+   Redis write fails a brand-new session is finalized `errored` and the publish
+   gets `503` (a resumed session is not aborted mid-reconnect).
 4. MediaMTX accepts the publish and writes built-in fMP4 HLS to the shared
    `/hls` volume. The custom media image (`media/Dockerfile`, production stage)
    wraps the pinned MediaMTX 1.23.0 binary in Alpine with `openssl`, BusyBox
@@ -321,8 +324,12 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    `/api/streams/:id/playback` and exchanges the new token, refreshing without
    a page reload. On a persistent stall (e.g. worker attempt switch), the
    player reloads playback info/master with backoff instead of waiting forever.
-   If the origin briefly loses Redis it keeps serving an active session from a
-   bounded local mapping cache instead of returning 503 mid-playback.
+   Authenticated segment responses are `private` (`max-age=300` Phase 1,
+   `max-age=31536000, immutable` worker output) and playlists/errors are
+   `no-store`, so shared caches do not store cookie-gated media while browsers
+   may cache segments. If the origin briefly loses Redis it keeps serving an
+   active session from a bounded LRU local mapping cache instead of returning
+   503 mid-playback.
 4. Player sends optional QoS/analytics heartbeats (startup time, rebuffer,
    rendition switches) to the API/analytics endpoint. Viewer presence uses a
    separate heartbeat with a random viewer UUID while the session is
@@ -885,9 +892,11 @@ new publishes with a clear error rather than degrading everyone.
   them on every media request (with expiry refresh by re-calling the playback
   API). Keep tokens/cookies out of URLs, CDN cache keys, and logs; configure
   `Access-Control-Allow-Credentials` with non-wildcard origins and use
-  `SameSite=None; Secure` when frontend and origin are cross-site. If a CDN
-  fronts the origin, configure equivalent signed-cookie validation there or
-  forward cookies to the origin without caching on the cookie.
+  `SameSite=None; Secure` when frontend and origin are cross-site. Origin
+  segment responses are `private` under cookie auth so shared caches do not
+  store gated media; if a CDN fronts the origin, configure equivalent
+  signed-cookie validation there and account for private caching, or forward
+  cookies to the origin without caching on the cookie.
 - Network separation: ingest hostnames/ports separated from API and origin;
   MediaMTX control API/metrics on private ports with auth/firewall; Postgres/
   Redis on private Docker networks; origin reachable only by CDN/edge. Serve
@@ -976,13 +985,14 @@ Implemented:
   mapping, signed/idempotent `POST /internal/hooks/ingest` with
   `webhook_events` dedupe, sanitized payloads, `last_event_at` ordering, and
   Redis binding ownership checks, per-node path reconciler with Redis lease,
-  reconnect grace (`ending_at`), and idle-publisher timeout, transactional
+  media-binding TTL refresh, reconnect grace (`ending_at`), and idle-publisher
+  timeout, transactional
   outbox dispatcher (`transcode.start` -> `stream:jobs`), worker lease/fencing
   hooks + private routes, fake worker consumer, bounded Postgres retention
   cleanup, CORS/body limits/security headers, `/health` + `/ready`.
 - `origin/`: Bun HLS origin serving `/hls/<sessionId>/<file>` from the shared
-  volume via Redis lookup, CORS, HEAD, single byte ranges, cache headers, a
-  bounded mapping cache for short Redis outages, and signed-token to HttpOnly
+  volume via Redis lookup, CORS, HEAD, single byte ranges, private authenticated cache headers, a
+  bounded LRU mapping cache for short Redis outages, and signed-token to HttpOnly
   session-cookie exchange plus per-request cookie verification.
 - Verified end to end with synthetic `ffmpeg -f lavfi` publishers over RTMP
   and SRT in dev and prod profiles: auth hook, live transition, playlist and

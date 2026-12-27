@@ -95,6 +95,9 @@ function reconcilerDeps(lock: ReconcilerLock) {
       async getSessionMediaPath() {
         return null;
       },
+      async refreshSessionMediaPath() {
+        return false;
+      },
       async deleteSessionMediaPath() {},
     } satisfies MediaStore,
     mediaOutputStore: {

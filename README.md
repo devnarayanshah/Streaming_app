@@ -69,7 +69,7 @@ ports, so you can run either one — or both at once.
 cp .env.example .env
 ```
 
-Generate five secrets and put them in `.env`:
+Generate six secrets and put them in `.env`:
 
 ```bash
 openssl rand -hex 32   # POSTGRES_PASSWORD
@@ -77,6 +77,7 @@ openssl rand -hex 32   # REDIS_PASSWORD
 openssl rand -hex 32   # MEDIA_HOOK_SECRET
 openssl rand -hex 32   # MEDIA_EVENT_SECRET
 openssl rand -hex 32   # WORKER_HOOK_SECRET
+openssl rand -hex 32   # PLAYBACK_TOKEN_SECRET
 ```
 
 Set `UID` and `GID` to your host user so bind-mounted files stay editable:
@@ -480,7 +481,11 @@ credentials (`hls.js` `xhrSetup` with `withCredentials = true`, native
 `crossOrigin="use-credentials"`); use `PLAYBACK_COOKIE_SAMESITE=none` with
 `PLAYBACK_COOKIE_SECURE=true` when frontend and origin are cross-site. With a
 CDN in front, forward the cookie without putting it in cache keys or logs (or
-enforce equivalent signed-cookie validation at the CDN).
+enforce equivalent signed-cookie validation at the CDN). Authenticated origin
+segment responses use `private` cache headers (`max-age=300` for Phase 1,
+`max-age=31536000, immutable` for worker output) while playlists and errors
+stay `no-store`, so browsers may cache segments without shared caches storing
+cookie-gated media.
 
 The stream API is keyed to the seeded bootstrap channel for now; there is no
 auth or channel/stream CRUD yet. Stream keys are created, rotated, or revoked
@@ -535,7 +540,11 @@ The server reads `PORT` (default `8000`), `HOST` (default `0.0.0.0`), and the
 env vars shown in `server/.env.example`. Publish validation enforces one active
 session per channel, rejects bad/revoked keys (including a key revoked under
 the channel lock before session creation) with 401, returns 409 for a duplicate
-publisher, and binds `hls:session:<sessionId>` in Redis with a TTL. After
+publisher, and binds `hls:session:<sessionId>` in Redis with a 7-day TTL. The
+reconciler refreshes that TTL on every pass for active sessions with a valid
+binding via a non-creating Redis `EXPIRE`, so streams longer than 7 days stay
+addressable without racing cleanup into a resurrected key; refresh failures are
+logged with only the session ID and error name. After
 binding it re-checks that the session is still active; if a concurrent
 revocation ended it, the binding is removed and the publish is rejected with
 401. Rotating or revoking a key while a publisher is live ends that session
@@ -704,7 +713,8 @@ docker compose --profile dev exec redis \
   sh -c 'redis-cli -a "$REDIS_PASSWORD" ping'
 ```
 
-Live Redis state: `hls:session:<sessionId>` (internal ingest path, TTL),
+Live Redis state: `hls:session:<sessionId>` (internal ingest path, 7-day TTL
+refreshed by the reconciler for active valid bindings),
 `hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL
 refreshed by the lease-owning worker every third of `OUTPUT_TTL_SECONDS`),
 `ingest:progress:<sessionId>` (MediaMTX inbound byte counter and last
@@ -861,7 +871,9 @@ version:
   Always sends `Vary: Origin`; when an output lookup fails it falls back to the
   Phase 1 media binding and returns 503 only if both lookup paths fail.
   Exchanges API-minted playback tokens for `HttpOnly` session-path cookies and
-  rejects unauthorized media requests with `403`. CDN in front in production.
+  rejects unauthorized media requests with `403`. Its Redis-outage fallback
+  cache is bounded and LRU; authenticated segment responses are `private`.
+  CDN in front in production.
   Segments never go through the API; the stream key never appears in playback
   URLs and the token never appears in URLs or logs.
 - **FFmpeg worker (`worker/`)** — one supervised encoder per live session,
@@ -878,7 +890,7 @@ Two rules drive the design:
 
 1. **Keep existing media independent of the control plane.** If the API or
    Postgres is down, active playback and media processes keep running; if
-   Redis drops briefly, the origin falls back to a bounded local mapping cache.
+   Redis drops briefly, the origin falls back to a bounded local LRU mapping cache.
    New publishes/reconnects and new transcode jobs wait for the control plane.
    Signed lifecycle hooks drive `ingesting -> live -> ending -> offline` with
    webhook dedupe and a reconnect grace window, while the per-node reconciler
@@ -947,7 +959,7 @@ cd worker && bun run typecheck && bun test
 - [x] Redis session mapping + per-node reconciler (`ingesting -> live -> offline|errored`) with compare-and-expire lease
 - [x] Signed lifecycle hooks (HMAC/timestamp, `webhook_events` dedupe, event shipper, custom media image; reconciler safety net)
 - [x] MediaMTX 1.23 in Compose (RTMP/SRT, built-in fMP4 HLS passthrough, auth hook, internal API/metrics)
-- [x] Session-scoped HLS origin (Redis lookup, CORS, HEAD/range, cache headers, bounded outage cache)
+- [x] Session-scoped HLS origin (Redis lookup, CORS, HEAD/range, cache headers, bounded LRU outage cache, `private` authenticated segment caching)
 - [x] End-to-end RTMP and SRT verification in dev and prod profiles
 - [x] GitHub Actions CI for lint, typecheck, tests, build, and Docker image builds
 - [x] Architecture, production, and live-pipeline design docs
@@ -1020,8 +1032,9 @@ Before exposing it publicly:
 - Put a reverse proxy with TLS in front of the API and origin; do not expose
   Postgres, Redis, MediaMTX's internal RTSP/API/metrics/HLS ports, or the raw
   origin unless the CDN needs it.
-- Use real secrets (all five: Postgres, Redis, media hook, media event secret,
-  worker hook) and Docker secrets instead of plain env vars.
+- Use real secrets (all six: Postgres, Redis, media hook, media event secret,
+  worker hook, and playback token secret) and Docker secrets instead of plain
+  env vars.
 - Remove host port mappings for Postgres and Redis; separate dev and prod
   databases/volumes.
 - Sweep old MediaMTX `/hls/live` files on the media/origin node (the worker

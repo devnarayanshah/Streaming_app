@@ -191,7 +191,10 @@ Notes:
   `/hls/live/<stream_key>/` with `index.m3u8` as the entry playlist plus
   variant/audio playlists and hash-prefixed fMP4 init/segment files. The origin
   is the only public surface and maps `/hls/<session_id>/<file>` to that
-  directory. On end, the Redis mapping is deleted so the session returns 404,
+  directory. The API reconciler refreshes the binding's 7-day TTL for active
+  valid bindings with a non-creating `EXPIRE`, so streams longer than 7 days
+  stay addressable without racing cleanup into a resurrected key. On end, the
+  Redis mapping is deleted so the session returns 404,
   even though MediaMTX leaves root-owned files behind on the volume until a
   separate cleanup removes them. New sessions use a new session ID; MediaMTX
   overwrites playlists and writes new hash-prefixed init files, so old files
@@ -293,17 +296,24 @@ Implemented origin (`origin/`) behavior:
   which players use for init/segment requests; malformed ranges return 416.
 - Caching: playlists send `no-cache, no-store, must-revalidate` and errors send
   `no-store`. Worker output segments/init files are session/run-scoped and sent
-  with `public, max-age=31536000, immutable`. Phase 1 MediaMTX segments stay
-  `public, max-age=300` because those paths are reused across sessions.
+  with `max-age=31536000, immutable`; Phase 1 MediaMTX segments stay
+  `max-age=300` because those paths are reused across sessions. With playback
+  auth configured (required in production), segment responses use `private`
+  with those max-ages so shared caches do not store cookie-gated media while
+  browser-private caching still works; without playback auth the helper falls
+  back to `public`.
 - Redis outage resilience: the origin checks Redis on every request while it is
   healthy, but if Redis is unreachable it keeps serving previously valid
-  session and output mappings from bounded in-memory caches (stale window 5
-  minutes). Ended sessions still stop immediately once Redis is reachable, and
-  sessions never seen before still fail with 503.
+  session and output mappings from bounded in-memory LRU caches (stale window 5
+  minutes; lookups and stale-window hits update recency without extending the
+  stale window). Ended sessions still stop immediately once Redis is reachable,
+  and sessions never seen before still fail with 503.
 - In production, origin is not public: CDN pulls from it, with signed
-  cookies/URLs for private streams. Prefer signed cookies (or configure the CDN
-  to exclude a query token from the cache key) so segments stay cacheable and
-  the token does not leak into logs. Keep the origin vendor-neutral so it can
+  cookies/URLs for private streams. Because authenticated origin responses are
+  `private`, shared caches will not store them by default: either configure the
+  CDN to validate equivalent signed cookies and cache segments explicitly with
+  a token-free key, or pass media through uncached. Never put the `hls_playback`
+  cookie/token in cache keys or logs. Keep the origin vendor-neutral so it can
   be replaced/fronted by nginx or Caddy when TLS/edge features need it.
 - Origin and media process must share the same node/local disk. If the origin
   is on a different host, do not paper over it with NFS for the hot path;
@@ -676,8 +686,9 @@ Worker behavior in `worker/src/`:
       failures fall back to the Phase 1 binding; nested worker files are limited
       to the bound run or the active master's run (origin unit tests).
 - [x] Playlist cache headers are short (`no-cache, no-store, must-revalidate`);
-      worker segments are immutable and long-lived (`31536000, immutable`);
-      Phase 1 segments remain `max-age=300` (origin unit tests).
+      worker segments are immutable and long-lived (`max-age=31536000,
+      immutable`); Phase 1 segments remain `max-age=300`; authenticated segment
+      responses are `private` (origin unit tests).
 - [ ] Segment 404 for an evicted segment returns a clean error and player
       recovers.
 - [ ] Autoplay starts muted and unmutes on click; `playsInline` on iOS.
@@ -712,7 +723,7 @@ Worker behavior in `worker/src/`:
 - No leftover FFmpeg/worker processes after a stream ends (Phase 2+).
 - API restart keeps stream keys valid.
 - Origin keeps serving active sessions through a brief Redis outage using its
-  bounded mapping cache, and returns 404 after the session mapping is deleted.
+  bounded LRU mapping cache, and returns 404 after the session mapping is deleted.
 
 **Phase 2**
 

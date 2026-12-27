@@ -3,7 +3,10 @@ import type { Db } from "../../src/db/client";
 import type { MediaApi, MediaPublisherKicker } from "../../src/media/client";
 import type { MediaOutputStore } from "../../src/media/output-store";
 import type { MediaProgressStore } from "../../src/media/progress-store";
-import type { MediaStore } from "../../src/media/store";
+import {
+  SESSION_MEDIA_TTL_SECONDS,
+  type MediaStore,
+} from "../../src/media/store";
 import type { WorkerLeaseInspector } from "../../src/workers/lease";
 import {
   DEFAULT_INGEST_IDLE_TIMEOUT_MS,
@@ -408,6 +411,9 @@ function makeMediaStore(overrides: Partial<MediaStore> = {}): MediaStore {
     async getSessionMediaPath() {
       return null;
     },
+    async refreshSessionMediaPath() {
+      return false;
+    },
     async deleteSessionMediaPath() {},
     ...overrides,
   };
@@ -534,6 +540,89 @@ function makeLiveDeps(
   };
   return { deps, degraded };
 }
+
+describe("reconcileOnce media binding refresh", () => {
+  test("refreshes the media binding TTL for active valid bindings", async () => {
+    const refreshCalls: Array<{ sessionId: string; ttlSeconds: number }> = [];
+    const { deps } = makeLiveDeps({
+      now: () => fresh,
+      mediaStore: makeMediaStore({
+        async getSessionMediaPath() {
+          return mediaPath;
+        },
+        async refreshSessionMediaPath(id, ttlSeconds) {
+          refreshCalls.push({ sessionId: id, ttlSeconds });
+          return true;
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 0,
+      markedDegraded: 0,
+      finalized: 0,
+      cleanedBindings: 0,
+    });
+    expect(refreshCalls).toEqual([
+      { sessionId, ttlSeconds: SESSION_MEDIA_TTL_SECONDS },
+    ]);
+  });
+
+  test("does not refresh when the binding is missing or malformed", async () => {
+    let refreshCalls = 0;
+    for (const binding of [null, "live/short"]) {
+      const { deps } = makeLiveDeps({
+        now: () => fresh,
+        session: { status: "ingesting" },
+        mediaStore: makeMediaStore({
+          async getSessionMediaPath() {
+            return binding;
+          },
+          async refreshSessionMediaPath() {
+            refreshCalls += 1;
+            return true;
+          },
+        }),
+      });
+
+      const summary = await reconcileOnce(deps);
+      expect(summary.checked).toBe(1);
+    }
+    expect(refreshCalls).toBe(0);
+  });
+
+  test("logs refresh failures and continues reconciliation", async () => {
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      mediaStore: makeMediaStore({
+        async getSessionMediaPath() {
+          return mediaPath;
+        },
+        async refreshSessionMediaPath() {
+          throw new Error(`redis failed for ${mediaPath}`);
+        },
+      }),
+      log: (message, meta) => logs.push({ message, meta }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+    expect(logs).toEqual([
+      {
+        message: "failed to refresh media binding",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+  });
+});
 
 describe("reconcileOnce worker lease detection", () => {
   test("marks a live session degraded when its lease is missing after grace", async () => {

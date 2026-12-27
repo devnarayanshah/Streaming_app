@@ -34,6 +34,9 @@ const mediaStore: MediaStore = {
   async getSessionMediaPath() {
     return null;
   },
+  async refreshSessionMediaPath() {
+    return false;
+  },
   async deleteSessionMediaPath() {},
 };
 

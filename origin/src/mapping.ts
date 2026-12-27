@@ -32,7 +32,13 @@ function createCachedLookup(
   const cache = new Map<string, CacheEntry>();
 
   const remember = (sessionId: string, path: string) => {
-    if (maxEntries > 0 && cache.size >= maxEntries && !cache.has(sessionId)) {
+    // Delete before set so a cache hit/update moves the entry to the most
+    // recently used position instead of keeping its original insertion order.
+    if (cache.delete(sessionId)) {
+      cache.set(sessionId, { path, staleUntil: now() + staleTtlMs });
+      return;
+    }
+    if (maxEntries > 0 && cache.size >= maxEntries) {
       const oldest = cache.keys().next();
       if (!oldest.done) cache.delete(oldest.value);
     }
@@ -52,6 +58,10 @@ function createCachedLookup(
     } catch (error) {
       const entry = cache.get(sessionId);
       if (entry && now() <= entry.staleUntil) {
+        // A stale-window hit still counts as a use for LRU eviction, without
+        // extending the bounded stale window itself.
+        cache.delete(sessionId);
+        cache.set(sessionId, entry);
         log("using cached hls mapping during redis outage", { sessionId });
         return entry.path;
       }

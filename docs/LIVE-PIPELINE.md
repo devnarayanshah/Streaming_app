@@ -276,10 +276,15 @@ Implemented origin (`origin/`) behavior:
   directory listing; serve only the `/hls` root.
 - CORS: allow configured origins (`CORS_ORIGINS`; `http://localhost:3000` in
   dev, `http://localhost:3001` in prod), `GET`/`HEAD`/`POST`/`OPTIONS`, and the
-  `Range`/`Content-Type` headers. Reject/omit CORS for unknown origins;
+  `Range`/`Content-Type` headers. Configured origins must be bare HTTP(S)
+  origins (no path, query, fragment, or credentials) and are canonicalized to
+  the URL origin. Reject/omit CORS for unknown origins;
   credentials are enabled only for allowlisted origins. Every response sends
   `Vary: Origin`, including disallowed/no-Origin requests and cacheable
-  segments, because CORS headers depend on the request origin.
+  segments, because CORS headers depend on the request origin, and carries the
+  baseline security headers (`x-content-type-options: nosniff`,
+  `x-frame-options: DENY`, `referrer-policy: no-referrer`) on media, preflight,
+  health, and error responses.
 - Playback auth: `/api/streams/:id/playback` returns a short-lived
   session-bound HMAC token (`PLAYBACK_TOKEN_SECRET`, TTL
   `PLAYBACK_TOKEN_TTL_MS`, default 120s). `POST /hls/<sessionId>/token` accepts
@@ -523,7 +528,7 @@ Run the real FFmpeg worker (Compose `worker-dev`/`worker-prod`, or from
 cd worker
 bun install
 bun run start                 # or: bun run dev
-bun run typecheck && bun test # 121 tests including real-FFmpeg integration
+bun run typecheck && bun test # 126 tests including real-FFmpeg integration
 ```
 
 Worker behavior in `worker/src/`:
@@ -552,7 +557,9 @@ Worker behavior in `worker/src/`:
   level/codec/bitrate derivation), `ffmpeg-args.ts`, `encoder.ts` (process
   groups, progress parsing, restart/backoff, healthy-run reset, fresh-lease
   publish, abort-before-run checks during disk/setup), atomic playlist/file
-  helpers, and playlist validation.
+  helpers, and strict variant-playlist validation (one `#EXTINF` with a comma
+  and positive finite duration per media segment, no dangling/duplicate
+  `#EXTINF`, and a positive decimal integer `#EXT-X-TARGETDURATION`).
 - `config.ts` sanitizes and clamps the default `WORKER_ID`
   (`worker-<hostname>-<pid>`) to the API's 128-character pattern.
 - `bindings.ts` implements session/output key validation and the Lua CAS for
@@ -579,10 +586,11 @@ Worker behavior in `worker/src/`:
       revocation won the race). `db:seed --rotate/--revoke` revokes keys and
       ends the active session as `offline` (`stream_key_revoked`) in one
       transaction, then kicks matching MediaMTX RTMP/SRT publishers through the
-      control API and deletes Redis media/output bindings. Kick or cleanup
-      failures warn and exit non-zero; binding cleanup is retried by the
-      reconciler via `bindings_deleted_at`, and a failed kick may require a
-      manual MediaMTX kick.
+      control API, deletes the worker lease and Redis media/output bindings, and
+      clears progress state best-effort. Kick or binding-cleanup failures warn
+      and exit non-zero; binding cleanup is retried by the reconciler via
+      `bindings_deleted_at`, and a failed kick may require a manual MediaMTX
+      kick.
 - [ ] No audio (silent stereo fallback) and video-only sources are supported;
       audio-only is rejected. Still verify mono/5.1/multiple audio tracks on
       real sources.

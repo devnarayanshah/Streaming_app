@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Config } from "../../src/config/env";
 import type { Db } from "../../src/db/client";
 import { streamSessions, streams, type StreamSessionStatus } from "../../src/db/schema";
+import type { MediaOutputStore } from "../../src/media/output-store";
 import { playbackRoutes } from "../../src/playback/routes";
 
 const streamId = "11111111-1111-4111-8111-111111111111";
@@ -75,9 +76,23 @@ const config = {
   playbackTokenTtlMs: 120_000,
 } as Config;
 
-async function getPlayback(found: { stream: StreamRow; session: SessionRow | null } | null) {
-  const app = playbackRoutes({ db: fakeDb(found), config });
+async function getPlayback(
+  found: { stream: StreamRow; session: SessionRow | null } | null,
+  mediaOutputStore?: MediaOutputStore,
+) {
+  const app = playbackRoutes({ db: fakeDb(found), config, mediaOutputStore });
   return app.handle(new Request(`http://localhost/api/streams/${streamId}/playback`));
+}
+
+function outputStore(calls: string[]): MediaOutputStore {
+  return {
+    async setSessionOutputPath() {},
+    async getSessionOutputPath(id) {
+      calls.push(id);
+      return `worker/${id}/2`;
+    },
+    async deleteSessionOutputPath() {},
+  };
 }
 
 describe("playback route", () => {
@@ -120,5 +135,33 @@ describe("playback route", () => {
       new Request("http://localhost/api/streams/not-a-uuid/playback"),
     );
     expect(response.status).toBe(400);
+  });
+
+  test("only resolves worker output for live or degraded sessions", async () => {
+    for (const status of ["ingesting", "transcoding", "ending", "offline", "errored"] as const) {
+      const calls: string[] = [];
+      const response = await getPlayback(
+        { stream, session: sessionWith(status) },
+        outputStore(calls),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ status: "offline" });
+      expect(calls).toEqual([]);
+    }
+
+    for (const status of ["live", "degraded"] as const) {
+      const calls: string[] = [];
+      const response = await getPlayback(
+        { stream, session: sessionWith(status) },
+        outputStore(calls),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { status: string; url: string };
+      expect(body.status).toBe("live");
+      expect(body.url).toBe(
+        `http://localhost:8080/hls/${sessionId}/master.m3u8`,
+      );
+      expect(calls).toEqual([sessionId]);
+    }
   });
 });

@@ -122,7 +122,8 @@ worker ladder; never run both HLS outputs on one path.
    `bun run db:seed`; auth comes later. Rotating or revoking ends the channel's
    active session in the same Postgres transaction (`offline`,
    `error=stream_key_revoked`), then kicks matching MediaMTX RTMP/SRT
-   publishers and cleans the session's Redis bindings. A stream is the
+   publishers and cleans the session's worker lease, Redis media/output
+   bindings, and best-effort progress state. A stream is the
    channel's broadcast metadata; a stream session is one actual ingest run.
 2. OBS publishes to MediaMTX (`rtmp://.../live/<key>` or
    `srt://...?streamid=publish:live/<key>`). MediaMTX calls the API auth hook
@@ -230,7 +231,10 @@ worker ladder; never run both HLS outputs on one path.
    `/hls/<sessionId>` (`SameSite` configurable, optional `Secure`), and rejects
    media requests without a valid session cookie with `403` (`no-store`) before
    any Redis/disk lookup. Tokens bind the session UUID and expiry and are never
-   accepted in URLs or logged.
+   accepted in URLs or logged. Every origin response carries
+   `x-content-type-options: nosniff`, `x-frame-options: DENY`, and
+   `referrer-policy: no-referrer`; `CORS_ORIGINS` accepts only bare HTTP(S)
+   origins canonicalized to their URL origin.
 7. Once the API reports `live`, `/api/streams/:id/playback` returns that
    session-scoped URL with an ISO `expiresAt` and a short-lived signed `token`.
    The player exchanges the token for the origin cookie, then fetches playlists
@@ -409,7 +413,8 @@ Rules:
   orchestration service kicks matching MediaMTX RTMP/SRT publishers through the
   control API, deletes the session worker lease, and then deletes the session
   media/output bindings so a late worker publish/refresh CAS cannot recreate
-  them. Publish auth
+  them; progress state is cleared best-effort (failures are logged but do not
+  keep binding cleanup pending). Publish auth
   takes the same channel lock for its active-key recheck and verifies session
   activity again after writing the Redis binding.
 - Idle-publisher detection: for ready `live|degraded` sessions with a known
@@ -583,7 +588,10 @@ should become an integration test or a runbook item as the feature lands.
   (causes 404s for in-flight viewers); use the worker sweeper.
 - Master playlist correctness: worker-generated with `FRAME-RATE`/accurate
   `CODECS`, variants gated until playable (FFmpeg's master lacks FRAME-RATE
-  and is written immediately).
+  and is written immediately). Variant playlists are validated strictly before
+  publishing: each media segment requires exactly one preceding `#EXTINF` with
+  a comma and positive finite duration, and `#EXT-X-TARGETDURATION` must be a
+  positive decimal integer.
 - Source smaller than the top ladder: cap renditions at source; never upscale
   by default.
 - Portrait/mobile sources: preserve aspect ratio; letterbox only by product

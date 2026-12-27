@@ -15,7 +15,7 @@
 
 COMPOSE ?= docker compose
 
-.PHONY: help dev dev-fg prod prod-fg stop dev-down prod-down down clean logs ps config
+.PHONY: help dev dev-fg prod prod-fg stop dev-down prod-down down clean logs ps config validate
 
 help:
 	@printf '%s\n' \
@@ -30,7 +30,8 @@ help:
 		'make clean     Stop all containers and delete volumes' \
 		'make logs      Follow logs from the running stack' \
 		'make ps        Show container status' \
-		'make config    Print the resolved Compose config'
+		'make config    Print the resolved Compose config' \
+		'make validate  Check shell syntax and Compose config'
 
 dev:
 	$(COMPOSE) --profile dev up -d --build
@@ -67,3 +68,7 @@ ps:
 
 config:
 	$(COMPOSE) --profile dev --profile prod config
+
+validate:
+	@find . -path '*/node_modules' -prune -o -type f -name '*.sh' -print0 | xargs -0 -r -n1 sh -n
+	$(COMPOSE) --profile dev --profile prod config --quiet

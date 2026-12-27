@@ -16,10 +16,35 @@ env:
   BUN_VERSION: "1.4.5"
 
 jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          find . -path '*/node_modules' -prune -o -type f -name '*.sh' -print0 \
+            | xargs -0 -r -n1 sh -n
+
+      - name: Validate Compose config
+        env:
+          POSTGRES_DB: streamingapp
+          POSTGRES_USER: streamingapp
+          POSTGRES_PASSWORD: ci-postgres-password
+          REDIS_PASSWORD: ci-redis-password
+          MEDIA_HOOK_SECRET: ci-media-hook-secret-0123456789abcdef
+          MEDIA_EVENT_SECRET: ci-media-event-secret-0123456789abcdef
+          WORKER_HOOK_SECRET: ci-worker-secret-0123456789
+          PLAYBACK_TOKEN_SECRET: ci-playback-secret-0123456789
+        run: docker compose --profile dev --profile prod config --quiet
+
   client:
     name: Client
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: validate
     defaults:
       run:
         working-directory: client
@@ -49,6 +74,7 @@ jobs:
     name: Server
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: validate
     defaults:
       run:
         working-directory: server
@@ -95,6 +121,7 @@ jobs:
     name: Origin
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: validate
     defaults:
       run:
         working-directory: origin
@@ -118,6 +145,7 @@ jobs:
     name: Worker
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: validate
     defaults:
       run:
         working-directory: worker

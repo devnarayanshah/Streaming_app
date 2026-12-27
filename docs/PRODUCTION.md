@@ -85,9 +85,10 @@ bootstrap channel/key in Postgres, `--rotate` replaces the hash and prints the
 new key once, and `--revoke` revokes without issuing a replacement. Rotation
 and revocation lock the channel row, revoke active keys, end any active session
 as `offline` with `error=stream_key_revoked`, then terminate matching MediaMTX
-RTMP/SRT publishers, delete the session worker lease, and delete the session's
+RTMP/SRT publishers, delete the session worker lease, delete the session's
 Redis media/output bindings (lease first, so a late worker binding refresh
-cannot recreate them). The CLI warns and exits non-zero if the kick or cleanup
+cannot recreate them), and clear progress state best-effort. The CLI warns and
+exits non-zero if the kick or binding cleanup
 fails; binding cleanup is retried by the reconciler via
 `bindings_deleted_at`, and an authenticated API
 for these actions is later work. In-memory keys that vanish on API restart are
@@ -412,7 +413,7 @@ source-quality passthrough. It validates the full lifecycle without a worker:
 | Logs | Structured JSON → Loki or similar | `stream_id`, `session_id`, `request_id`; redact keys/tokens. |
 | Traces | OpenTelemetry → Tempo/Jaeger | API, worker, queue spans. |
 | Errors | Sentry or equivalent | Frontend + backend. |
-| CI/CD | Existing GitHub Actions | Add integration/soak tests and image publishing when a deploy target exists. |
+| CI/CD | Existing GitHub Actions (shell/Compose validation, lint, typecheck, unit/FFmpeg tests, server smoke test, Docker image builds) | Add integration/soak tests and image publishing when a deploy target exists. |
 | Deploy | Docker Compose on one node → role-split nodes with Compose/systemd or Nomad; Kubernetes later | Do not start with Kubernetes. |
 | Secrets | Docker secrets / SOPS / cloud secret manager | Not in git, not in images. |
 | Image scanning | Trivy/Grype + SBOM | Add to CI before public deployment. |
@@ -640,7 +641,13 @@ by a queue message staying pending for hours.
 ### API contracts (initial)
 
 The production server caps request bodies at 16 KiB via Bun's
-`maxRequestBodySize` in addition to the app-level body checks.
+`maxRequestBodySize` in addition to the app-level body reads, which require a
+single decimal `Content-Length` (malformed values return `400`, oversized
+declared or chunked bodies return `413`) and decode as fatal UTF-8. The API and
+origin add `x-content-type-options: nosniff`, `x-frame-options: DENY`, and
+`referrer-policy: no-referrer` to success, error, validation, preflight, and
+early-rejection responses; `CORS_ORIGINS` accepts only bare HTTP(S) origins
+(no path, query, fragment, or credentials) canonicalized to the URL origin.
 
 ```
 POST /api/streams
@@ -657,7 +664,8 @@ POST /api/channels/:id/stream-key      // not exposed yet; Phase 1 seeded
                       "srt":   "srt://host:8890?streamid=publish:live/<key>" } }
   // rotate/revoke revoke active keys, end the active session
   // (error=stream_key_revoked), kick matching MediaMTX publishers, and delete
-  // Redis media/output bindings; Phase 1 exposes this via `db:seed --rotate/--revoke`
+  // the worker lease plus Redis media/output bindings (clearing progress
+  // best-effort); Phase 1 exposes this via `db:seed --rotate/--revoke`
   // SRT stream IDs require the publish: prefix in MediaMTX
 
 GET /api/streams/:id
@@ -764,7 +772,8 @@ leases deduplicate by session/attempt. Finalized sessions whose worker lease
 or Redis media/output binding deletion failed remain eligible for retry via
 `bindings_deleted_at`, independent of active sessions or MediaMTX
 availability; cleanup deletes the worker lease before the bindings so a late
-worker refresh cannot recreate them.
+worker refresh cannot recreate them and clears progress state best-effort
+(clear failures are logged without blocking the cleanup marker).
 
 MediaMTX's built-in hooks do not carry an event ID, so the event shipper adds
 `eventId`, timestamp, and HMAC signature. The signature is verified over the
@@ -897,6 +906,10 @@ new publishes with a clear error rather than degrading everyone.
   store gated media; if a CDN fronts the origin, configure equivalent
   signed-cookie validation there and account for private caching, or forward
   cookies to the origin without caching on the cookie.
+- HTTP hardening: strict `Content-Length` and UTF-8 body parsing, 16 KiB API /
+  4 KiB token-exchange body caps, baseline security headers on every API and
+  origin response, and CORS allowlists restricted to bare HTTP(S) origins
+  canonicalized to the URL origin.
 - Network separation: ingest hostnames/ports separated from API and origin;
   MediaMTX control API/metrics on private ports with auth/firewall; Postgres/
   Redis on private Docker networks; origin reachable only by CDN/edge. Serve
@@ -904,9 +917,11 @@ new publishes with a clear error rather than degrading everyone.
 - HMAC-verify hooks with timestamp/replay window; validate all inputs; never
   trust webhook payload paths without checking ownership. Event shipper signs
   after MediaMTX invokes it; keep shipper credentials scoped.
-- Container hardening (already partly in place): non-root, read-only root
-  where possible, `no-new-privileges`, tmpfs, resource limits; pin image tags;
-  scan images; keep lockfiles; no secrets in images/git. Worker process
+- Container hardening: Compose sets `no-new-privileges:true` on the app
+  services plus Postgres/Redis, and the Redis healthcheck passes the password
+  through `REDISCLI_AUTH` rather than argv. Keep non-root, read-only rootfs
+  where possible, tmpfs, resource limits, pinned image tags, image scanning,
+  lockfiles, and no secrets in images/git. Worker process
   isolation/cgroup limits matter because FFmpeg parses untrusted media.
 - **Codec/FFmpeg licensing:** review GPL implications of x264 in distributed
   images and H.264/AAC patent licensing before public launch (hardware
@@ -989,7 +1004,8 @@ Implemented:
   timeout, transactional
   outbox dispatcher (`transcode.start` -> `stream:jobs`), worker lease/fencing
   hooks + private routes, fake worker consumer, bounded Postgres retention
-  cleanup, CORS/body limits/security headers, `/health` + `/ready`.
+  cleanup, strict body/`Content-Length` parsing, CORS/security headers, bare
+  origin validation, `/health` + `/ready`.
 - `origin/`: Bun HLS origin serving `/hls/<sessionId>/<file>` from the shared
   volume via Redis lookup, CORS, HEAD, single byte ranges, private authenticated cache headers, a
   bounded LRU mapping cache for short Redis outages, and signed-token to HttpOnly

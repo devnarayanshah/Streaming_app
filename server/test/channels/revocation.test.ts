@@ -27,6 +27,7 @@ type SetupOptions = {
   findActiveFailure?: boolean;
   deleteMediaFailure?: boolean;
   deleteOutputFailure?: boolean;
+  progressClearFailure?: boolean;
   deleteLeaseFailure?: boolean;
   markCleanedFailure?: boolean;
   action?: StreamKeyAction;
@@ -37,6 +38,7 @@ function setup(options: SetupOptions = {}) {
   const kickedPaths: string[] = [];
   const deletedMedia: string[] = [];
   const deletedOutput: string[] = [];
+  const clearedProgress: string[] = [];
   const deletedLeases: string[] = [];
   const markedCleaned: string[] = [];
   const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
@@ -90,6 +92,15 @@ function setup(options: SetupOptions = {}) {
         deletedOutput.push(id);
       },
     },
+    mediaProgressStore: {
+      async clearSessionProgress(id) {
+        events.push("clear-progress");
+        if (options.progressClearFailure) {
+          throw new Error(`redis progress clear failed for ${mediaPath}`);
+        }
+        clearedProgress.push(id);
+      },
+    },
     workerLeaseStore: {
       async deleteLease(id) {
         events.push("delete-lease");
@@ -132,6 +143,7 @@ function setup(options: SetupOptions = {}) {
     kickedPaths,
     deletedMedia,
     deletedOutput,
+    clearedProgress,
     deletedLeases,
     markedCleaned,
     logs,
@@ -161,6 +173,7 @@ describe("changeChannelStreamKey", () => {
     expect(h.deletedLeases).toEqual([sessionId]);
     expect(h.deletedMedia).toEqual([sessionId]);
     expect(h.deletedOutput).toEqual([sessionId]);
+    expect(h.clearedProgress).toEqual([sessionId]);
     expect(h.markedCleaned).toEqual([sessionId]);
     expect(h.events.indexOf("change-key")).toBeLessThan(h.events.indexOf("kick"));
     expect(h.events.indexOf("kick")).toBeLessThan(h.events.indexOf("delete-lease"));
@@ -293,6 +306,24 @@ describe("changeChannelStreamKey", () => {
     expect(h.markedCleaned).toEqual([]);
     expect(h.logs.map((entry) => entry.message)).toContain(
       "failed to delete worker lease for changed stream key",
+    );
+    const logged = JSON.stringify(h.logs);
+    expect(logged).not.toContain(streamKey);
+    expect(logged).not.toContain(mediaPath);
+  });
+
+  test("logs progress clear failures but still completes binding cleanup", async () => {
+    const h = setup({
+      paths: { [sessionId]: mediaPath },
+      progressClearFailure: true,
+    });
+    const outcome = await h.outcome;
+
+    expect(outcome?.bindingCleanupPending).toBe(false);
+    expect(h.clearedProgress).toEqual([]);
+    expect(h.markedCleaned).toEqual([sessionId]);
+    expect(h.logs.map((entry) => entry.message)).toContain(
+      "failed to clear media progress for changed stream key",
     );
     const logged = JSON.stringify(h.logs);
     expect(logged).not.toContain(streamKey);

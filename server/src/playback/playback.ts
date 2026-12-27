@@ -18,6 +18,10 @@ export type PlaybackSigningOptions = {
   now?: Date;
 };
 
+export function isPlaybackReady(status: StreamSessionStatus): boolean {
+  return status === "live" || status === "degraded";
+}
+
 // Phase 1 uses MediaMTX's built-in HLS output (`index.m3u8`). Phase 2 uses the
 // worker-generated ABR master (`master.m3u8`) once its output binding exists.
 // The origin rewrites the public session path to the internal media path, so
@@ -36,7 +40,7 @@ export function resolvePlayback(
   session: { id: string; status: StreamSessionStatus } | null,
   options: { workerOutput?: boolean; signing?: PlaybackSigningOptions } = {},
 ): PlaybackInfo {
-  if (!session || (session.status !== "live" && session.status !== "degraded")) {
+  if (!session || !isPlaybackReady(session.status)) {
     return { status: "offline" };
   }
   const url = buildPlaybackUrl(

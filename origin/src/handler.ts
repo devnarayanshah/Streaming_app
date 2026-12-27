@@ -20,6 +20,12 @@ import {
 
 const MAX_TOKEN_BODY_BYTES = 4096;
 
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+} as const;
+
 export type HandlerOptions = {
   hlsRoot: string;
   corsOrigins: string[];
@@ -28,16 +34,20 @@ export type HandlerOptions = {
   playbackAuth?: PlaybackAuthOptions;
 };
 
-function corsHeaders(origin: string | null, allowedOrigins: string[]): Record<string, string> {
+function baseResponseHeaders(
+  origin: string | null,
+  allowedOrigins: string[],
+): Record<string, string> {
   // CORS headers depend on the request Origin, so every response (including
   // disallowed/no-Origin responses and cacheable segments) must Vary: Origin
   // to keep shared caches from serving one origin's headers to another.
-  if (!origin || !allowedOrigins.includes(origin)) return { vary: "Origin" };
+  const base: Record<string, string> = { ...SECURITY_HEADERS, vary: "Origin" };
+  if (!origin || !allowedOrigins.includes(origin)) return base;
   return {
+    ...base,
     "access-control-allow-origin": origin,
     "access-control-allow-credentials": "true",
     "access-control-expose-headers": "Content-Length, Content-Range, Accept-Ranges",
-    vary: "Origin",
   };
 }
 
@@ -189,7 +199,7 @@ export function createHandler(
 ): (request: Request) => Promise<Response> {
   return async (request) => {
     const url = new URL(request.url);
-    const cors = corsHeaders(request.headers.get("origin"), options.corsOrigins);
+    const cors = baseResponseHeaders(request.headers.get("origin"), options.corsOrigins);
 
     if (request.method === "OPTIONS") {
       return new Response(null, {

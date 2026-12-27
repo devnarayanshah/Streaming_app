@@ -100,6 +100,24 @@ describe("origin handler", () => {
     expect(post.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
   });
 
+  test("adds baseline security headers to all responses", async () => {
+    const responses = [
+      await handler(new Request("http://origin.test/health")),
+      await hlsRequest(`/hls/${sessionId}/index.m3u8`),
+      await hlsRequest("/does-not-exist"),
+      await hlsRequest(`/hls/${sessionId}/index.m3u8`, { method: "POST" }),
+      await hlsRequest(`/hls/${sessionId}/index.m3u8`, {
+        method: "OPTIONS",
+        headers: { origin: "https://app.example" },
+      }),
+    ];
+    for (const response of responses) {
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("x-frame-options")).toBe("DENY");
+      expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    }
+  });
+
   test("serves the live playlist with CORS and no-store caching", async () => {
     const response = await hlsRequest(`/hls/${sessionId}/index.m3u8`, {
       headers: { origin: "https://app.example" },

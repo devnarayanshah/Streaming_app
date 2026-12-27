@@ -8,7 +8,7 @@ import {
   type MediaOutputStore,
 } from "../media/output-store";
 import { findStreamWithSession } from "../streams/service";
-import { resolvePlayback } from "./playback";
+import { isPlaybackReady, resolvePlayback } from "./playback";
 
 export function playbackRoutes({
   db,
@@ -31,7 +31,11 @@ export function playbackRoutes({
     }
 
     let workerOutput = false;
-    if (mediaOutputStore && found.session) {
+    if (
+      mediaOutputStore &&
+      found.session &&
+      isPlaybackReady(found.session.status)
+    ) {
       try {
         const outputPath = await mediaOutputStore.getSessionOutputPath(found.session.id);
         workerOutput = parseSessionOutputPath(found.session.id, outputPath) !== null;

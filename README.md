@@ -122,6 +122,7 @@ make dev-down      # stop just the dev profile
 make prod-down     # stop just the prod profile
 make down          # stop everything, keep data
 make clean         # stop everything and delete volumes (DB + deps)
+make validate      # check shell script syntax and Compose config
 ```
 
 > The app services are behind Compose profiles, so a bare `docker compose up`
@@ -152,7 +153,9 @@ the Compose networks (`app-network` for frontend/backend/media/worker, `data-net
 for Postgres/Redis/origin/worker). MediaMTX's RTSP (8554), API (9997), metrics (9998),
 and HLS listener (8888) are never host-mapped; the origin is the only HLS
 listener viewers use. Dev and prod use different host ports, so both profiles
-can run side by side.
+can run side by side. App services and Postgres/Redis set
+`no-new-privileges:true`; the Redis healthcheck passes the password through
+`REDISCLI_AUTH` rather than the `redis-cli` command line.
 
 The data network is deliberately **not** `internal: true`. Docker does not
 publish ports for containers attached only to an internal network, which made
@@ -396,7 +399,15 @@ docker run --rm --network host \
 
 The backend is an Elysia app on Bun. Validation uses Zod; errors use a
 consistent JSON shape. The production server passes the 16 KiB body cap to
-Bun as `maxRequestBodySize` in addition to the app-level body checks.
+Bun as `maxRequestBodySize` in addition to the app-level body checks. Request
+bodies are read with a strict `Content-Length` check (malformed values return
+`400`, oversized declared or chunked bodies return `413`) and fatal UTF-8
+decoding. The API and origin apply `x-content-type-options: nosniff`,
+`x-frame-options: DENY`, and `referrer-policy: no-referrer` to success, error,
+validation, preflight, and early-rejection responses. `CORS_ORIGINS` in both
+services accepts only bare `http`/`https` origins with no path, query,
+fragment, or embedded credentials; values are canonicalized to their URL
+origin.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -485,7 +496,8 @@ enforce equivalent signed-cookie validation at the CDN). Authenticated origin
 segment responses use `private` cache headers (`max-age=300` for Phase 1,
 `max-age=31536000, immutable` for worker output) while playlists and errors
 stay `no-store`, so browsers may cache segments without shared caches storing
-cookie-gated media.
+cookie-gated media. The origin also sends the baseline security headers on
+every media, preflight, health, and error response.
 
 The stream API is keyed to the seeded bootstrap channel for now; there is no
 auth or channel/stream CRUD yet. Stream keys are created, rotated, or revoked
@@ -504,7 +516,8 @@ cd server && bun run db:seed -- --revoke
 Rotation/revocation revokes the key and ends the channel's active session
 (`offline`, `error=stream_key_revoked`) in one Postgres transaction. The seed
 CLI then asks MediaMTX's control API (`MEDIA_API_URL`) to kick matching RTMP/SRT
-publishers and deletes the session's Redis media/output bindings. If MediaMTX
+publishers, deletes the session worker lease and Redis media/output bindings,
+and clears progress state best-effort. If MediaMTX
 or Redis is unreachable, the CLI prints a warning and exits non-zero; kick the
 publisher manually through MediaMTX if needed, and the reconciler retries
 binding cleanup via `bindings_deleted_at`. When MediaMTX runs in Compose, run
@@ -548,8 +561,9 @@ logged with only the session ID and error name. After
 binding it re-checks that the session is still active; if a concurrent
 revocation ended it, the binding is removed and the publish is rejected with
 401. Rotating or revoking a key while a publisher is live ends that session
-`offline` with `stream_key_revoked`, kicks its RTMP/SRT connection, and
-removes both Redis bindings.
+`offline` with `stream_key_revoked`, kicks its RTMP/SRT connection, deletes
+the session worker lease, clears progress state best-effort, and removes the
+media and output Redis bindings.
 If a publisher reconnects while the channel's previous session is `ending`
 within `RECONNECT_GRACE_MS`, the API locks the active session row `FOR UPDATE`
 and refreshes `ending_at` only while it is still `ending` with the same
@@ -632,6 +646,9 @@ same stream and writes actual HLS:
   audio-only sources, and synthesizes silent stereo audio for video-only ones.
 - Writes each encoder run to `/hls/<sessionId>/<run>/<variant>/` and atomically
   publishes `/hls/<sessionId>/master.m3u8` referencing only ready variants.
+  Variant playlists are validated strictly before publishing: every segment
+  needs exactly one preceding `#EXTINF` with a comma and a positive finite
+  duration, and `#EXT-X-TARGETDURATION` must be a positive decimal integer.
 - Publishes `hls:output:<sessionId>` = `worker/<sessionId>/<run>` through a Lua
   CAS against the current lease owner/attempt/fence after a fresh heartbeat
   renewal; the origin serves worker paths only when that binding validates.
@@ -922,6 +939,9 @@ codecs, queue, storage, LL-HLS) are in
 One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
 every push, pull request, and manual dispatch:
 
+- **Validate** — shell script syntax (`sh -n`) and
+  `docker compose --profile dev --profile prod config --quiet`; all other jobs
+  depend on it
 - **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
 - **Server** — install, `bun run typecheck`, `bun test`, start the API with
   smoke-test env and check `/health`
@@ -936,6 +956,7 @@ Dockerfiles still build.
 Run the same checks before pushing:
 
 ```bash
+make validate
 cd client && bun run lint && bun run typecheck && bun run build
 cd server && bun run typecheck && bun test
 cd origin && bun run typecheck && bun test

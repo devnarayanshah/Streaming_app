@@ -79,13 +79,77 @@ describe("app", () => {
     expect((await down.handle(new Request("http://localhost/ready"))).status).toBe(503);
   });
 
-  test("returns a structured 404", async () => {
+  test("returns a structured 404 with security headers", async () => {
     const app = appWithDb();
     const response = await app.handle(new Request("http://localhost/nope"));
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({
       error: { code: "not_found", message: "Route not found" },
     });
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("x-frame-options")).toBe("DENY");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+  });
+
+  test("adds security headers to success, error, and preflight responses", async () => {
+    const app = appWithDb();
+    const responses = [
+      await app.handle(new Request("http://localhost/health")),
+      await app.handle(new Request("http://localhost/nope")),
+      await app.handle(
+        new Request("http://localhost/health", {
+          method: "OPTIONS",
+          headers: {
+            origin: "https://app.example",
+            "access-control-request-method": "GET",
+          },
+        }),
+      ),
+    ];
+    for (const response of responses) {
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("x-frame-options")).toBe("DENY");
+      expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    }
+  });
+
+  test("rejects malformed and oversized Content-Length before reading the body", async () => {
+    const app = appWithDb(async () => {
+      throw new Error("should not be called");
+    });
+    const oversized = await app.handle(
+      new Request("http://localhost/api/streams", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(MAX_REQUEST_BODY_BYTES + 1),
+        },
+        body: "{}",
+      }),
+    );
+    expect(oversized.status).toBe(413);
+    expect(await oversized.json()).toEqual({
+      error: { code: "payload_too_large", message: "Request body too large" },
+    });
+    expect(oversized.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(oversized.headers.get("x-frame-options")).toBe("DENY");
+    expect(oversized.headers.get("referrer-policy")).toBe("no-referrer");
+
+    const malformed = await app.handle(
+      new Request("http://localhost/api/streams", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": "12x",
+        },
+        body: "{}",
+      }),
+    );
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({
+      error: { code: "invalid_request", message: "Invalid request" },
+    });
+    expect(malformed.headers.get("x-content-type-options")).toBe("nosniff");
   });
 
   test("applies CORS only to configured origins", async () => {
@@ -103,6 +167,39 @@ describe("app", () => {
       }),
     );
     expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  test("handles CORS preflight as a route with headers and security headers", async () => {
+    const app = appWithDb();
+    const allowed = await app.handle(
+      new Request("http://localhost/api/streams", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://app.example",
+          "access-control-request-method": "POST",
+        },
+      }),
+    );
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers.get("access-control-allow-origin")).toBe("https://app.example");
+    expect(allowed.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(allowed.headers.get("access-control-allow-methods")).toContain("POST");
+    expect(allowed.headers.get("access-control-max-age")).toBe("600");
+    expect(allowed.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const denied = await app.handle(
+      new Request("http://localhost/api/streams", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://evil.example",
+          "access-control-request-method": "POST",
+        },
+      }),
+    );
+    expect(denied.status).toBe(204);
+    expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+    expect(denied.headers.get("access-control-max-age")).toBe("600");
+    expect(denied.headers.get("x-content-type-options")).toBe("nosniff");
   });
 
   test("protects the MediaMTX auth hook with the shared secret", async () => {

@@ -25,6 +25,16 @@ describe("loadOriginConfig", () => {
     expect(() => loadOriginConfig({ ...base, CORS_ORIGINS: "ftp://bad" })).toThrow(
       "CORS_ORIGINS",
     );
+    for (const origin of [
+      "https://app.example/path",
+      "https://app.example?query=1",
+      "https://app.example#fragment",
+      "https://user:pass@app.example",
+    ]) {
+      expect(() => loadOriginConfig({ ...base, CORS_ORIGINS: origin })).toThrow(
+        "CORS_ORIGINS",
+      );
+    }
     expect(() => loadOriginConfig({ ...base, PLAYBACK_TOKEN_SECRET: undefined })).toThrow(
       "PLAYBACK_TOKEN_SECRET",
     );
@@ -45,7 +55,7 @@ describe("loadOriginConfig", () => {
   test("normalizes origins and paths", () => {
     const config = loadOriginConfig({
       ...base,
-      CORS_ORIGINS: "https://a.example/, https://b.example",
+      CORS_ORIGINS: "https://A.Example/, https://b.example/",
       HLS_ROOT: "/var/hls",
       PLAYBACK_COOKIE_SAMESITE: "none",
       PLAYBACK_COOKIE_SECURE: "true",

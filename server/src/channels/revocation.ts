@@ -5,6 +5,7 @@ import type {
   PublisherKickResult,
 } from "../media/client";
 import type { MediaOutputStore } from "../media/output-store";
+import type { MediaProgressStore } from "../media/progress-store";
 import type { MediaStore } from "../media/store";
 import {
   findActiveSessionByChannelId,
@@ -65,6 +66,7 @@ export async function changeChannelStreamKey({
   action,
   mediaStore,
   mediaOutputStore,
+  mediaProgressStore,
   workerLeaseStore,
   publisherKicker,
   now = () => new Date(),
@@ -76,6 +78,7 @@ export async function changeChannelStreamKey({
   action: StreamKeyAction;
   mediaStore: Pick<MediaStore, "getSessionMediaPath" | "deleteSessionMediaPath">;
   mediaOutputStore?: Pick<MediaOutputStore, "deleteSessionOutputPath">;
+  mediaProgressStore?: Pick<MediaProgressStore, "clearSessionProgress">;
   workerLeaseStore?: { deleteLease(sessionId: string): Promise<void> };
   publisherKicker: MediaPublisherKicker;
   now?: () => Date;
@@ -202,6 +205,20 @@ export async function changeChannelStreamKey({
       } catch (error) {
         cleaned = false;
         log("failed to delete media output binding for changed stream key", {
+          channelId,
+          sessionId,
+          name: errorName(error),
+        });
+      }
+    }
+
+    // Progress state is best-effort like the reconciler's cleanup: a failure
+    // is logged but does not keep the whole binding cleanup pending.
+    if (mediaProgressStore) {
+      try {
+        await mediaProgressStore.clearSessionProgress(sessionId);
+      } catch (error) {
+        log("failed to clear media progress for changed stream key", {
           channelId,
           sessionId,
           name: errorName(error),

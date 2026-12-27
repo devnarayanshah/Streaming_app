@@ -76,6 +76,16 @@ describe("loadConfig", () => {
       "PUBLIC_INGEST_SRT_URL",
     );
     expect(() => loadConfig({ ...base, CORS_ORIGINS: "ftp://bad" })).toThrow("CORS_ORIGINS");
+    for (const origin of [
+      "https://app.example/path",
+      "https://app.example?query=1",
+      "https://app.example#fragment",
+      "https://user:pass@app.example",
+    ]) {
+      expect(() => loadConfig({ ...base, CORS_ORIGINS: origin })).toThrow(
+        "CORS_ORIGINS",
+      );
+    }
     expect(() => loadConfig({ ...base, MEDIA_API_URL: "ftp://bad" })).toThrow("MEDIA_API_URL");
     expect(() => loadConfig({ ...base, MEDIA_EVENT_REPLAY_WINDOW_MS: "500" })).toThrow(
       "MEDIA_EVENT_REPLAY_WINDOW_MS",
@@ -149,7 +159,7 @@ describe("loadConfig", () => {
   test("normalizes URLs and CSV origins", () => {
     const config = loadConfig({
       ...base,
-      CORS_ORIGINS: "https://a.example/, https://b.example",
+      CORS_ORIGINS: "https://A.Example/, https://b.example/",
       PUBLIC_INGEST_RTMP_URL: "rtmp://ingest.example:1935/",
       PUBLIC_HLS_BASE_URL: "https://cdn.example/hls/",
       MEDIA_API_URL: "http://media:9997/",

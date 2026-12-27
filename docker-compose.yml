@@ -81,6 +81,8 @@ services:
       retries: 6
       # First start installs node_modules into the volume.
       start_period: 120s
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 1g
     logging: *default-logging
 
@@ -150,6 +152,8 @@ services:
     networks:
       - app-network
       - data-network
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 1g
     logging: *default-logging
 
@@ -182,6 +186,8 @@ services:
         condition: service_healthy
     networks:
       - app-network
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 512m
     logging: *default-logging
 
@@ -226,6 +232,8 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 256m
     logging: *default-logging
 
@@ -264,6 +272,8 @@ services:
     networks:
       - app-network
       - data-network
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 2g
     logging: *default-logging
 
@@ -516,6 +526,8 @@ services:
       start_period: 15s
     networks:
       - data-network
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 1g
     logging: *default-logging
 
@@ -540,13 +552,15 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - 'redis-cli -a "$$REDIS_PASSWORD" ping 2>/dev/null | grep -q PONG'
+        - 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping 2>/dev/null | grep -q PONG'
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
     networks:
       - data-network
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 256m
     logging: *default-logging
 

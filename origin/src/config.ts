@@ -22,10 +22,31 @@ function hasProtocol(value: string, protocols: string[]): boolean {
   }
 }
 
+function isBareHttpOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
 const httpUrlSchema = z
   .string()
   .refine((value) => hasProtocol(value, ["http:", "https:"]), "must be an http(s) URL")
   .transform(stripTrailingSlashes);
+
+const httpOriginSchema = z
+  .string()
+  .refine(isBareHttpOrigin, "must be a bare http(s) origin")
+  .transform((value) => new URL(value).origin);
 
 const redisUrlSchema = z.string().refine(
   (value) => hasProtocol(value, ["redis:", "rediss:"]),
@@ -42,7 +63,7 @@ const csvOriginsSchema = z.preprocess(
       .filter(Boolean)
       .map(stripTrailingSlashes);
   },
-  z.array(httpUrlSchema).min(1).default(["http://localhost:3000"]),
+  z.array(httpOriginSchema).min(1).default(["http://localhost:3000"]),
 );
 
 const envSchema = z.object({

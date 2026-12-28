@@ -518,11 +518,12 @@ Rotation/revocation revokes the key and ends the channel's active session
 CLI then asks MediaMTX's control API (`MEDIA_API_URL`) to kick matching RTMP/SRT
 publishers, deletes the session worker lease and Redis media/output bindings,
 and clears progress state best-effort. If MediaMTX
-or Redis is unreachable, the CLI prints a warning and exits non-zero; kick the
-publisher manually through MediaMTX if needed, and the reconciler retries
-binding cleanup via `bindings_deleted_at`. When MediaMTX runs in Compose, run
-the seed command inside `backend-dev`/`backend-prod` (or point both
-`REDIS_URL` and `MEDIA_API_URL` at the reachable services).
+or Redis is unreachable, the CLI prints a warning and exits non-zero; the
+reconciler retries binding cleanup via `bindings_deleted_at` and its per-node
+MediaMTX sweep kicks any path left unbound by the revoked session after
+rechecking current channel/session/binding ownership. When MediaMTX runs in
+Compose, run the seed command inside `backend-dev`/`backend-prod` (or point
+both `REDIS_URL` and `MEDIA_API_URL` at the reachable services).
 
 Example request flow:
 
@@ -563,7 +564,12 @@ revocation ended it, the binding is removed and the publish is rejected with
 401. Rotating or revoking a key while a publisher is live ends that session
 `offline` with `stream_key_revoked`, kicks its RTMP/SRT connection, deletes
 the session worker lease, clears progress state best-effort, and removes the
-media and output Redis bindings.
+media and output Redis bindings. The reconciler additionally sweeps MediaMTX
+paths on its node that are not bound to an active session, rechecking current
+channel/session/binding ownership before kicking, so a publish auth hook that
+finished just after the revocation kick cannot leave an orphaned publisher
+running. Ownership lookup failures skip the path and log only a bounded error
+name; kick failures log only `{kicked, failed}` counts, never the path or key.
 If a publisher reconnects while the channel's previous session is `ending`
 within `RECONNECT_GRACE_MS`, the API locks the active session row `FOR UPDATE`
 and refreshes `ending_at` only while it is still `ending` with the same
@@ -586,8 +592,12 @@ error name/counts, never the media path or key). Binding cleanup removes the
 progress key best-effort; a clear failure is logged without blocking
 `bindings_deleted_at`. The reconciler lists MediaMTX paths with paginated
 `/v3/paths/list` calls (`page=0..`, 1000 per page, stopping at `pageCount` or a
-short page and capped at 100 pages); malformed responses fail with a generic
-error that never echoes a path or key. While a tick is running, its Redis
+short page and capped at 100 pages) on every tick, including ticks with no
+active sessions; malformed responses fail with a generic
+error that never echoes a path or key. If MediaMTX is unreachable while active
+sessions exist, the tick fails so they are left untouched for retry; with no
+active sessions it logs `failed to list MediaMTX paths` with only the error
+name and returns after pending binding cleanup. While a tick is running, its Redis
 compare-and-expire lease is refreshed every third of the lease TTL without
 overlapping refreshes; a refresh error is retried, and a lost lease stops
 refreshing and skips release so the next tick must reacquire it.
@@ -712,7 +722,10 @@ ordering, and `bindings_deleted_at` for binding cleanup retries), `outbox`
 scheduling and `failed_at` dead-letter marker), `webhook_events` (signed hook
 dedupe/audit with sanitized payloads and no raw path/stream key), and
 `recordings` for later phases. `webhook_events(processed_at)` is indexed for
-retention cleanup. Session status moves `ingesting -> live` via signed
+retention cleanup, and the partial index
+`stream_sessions_pending_cleanup_idx` on `(ingest_node, ended_at)` backs the
+reconciler's pending binding-cleanup query for terminal sessions with
+`bindings_deleted_at` null. Session status moves `ingesting -> live` via signed
 lifecycle hooks or the per-node reconciler fallback, `live|degraded ->
 degraded` via a lease-fenced
 worker terminal-failure report, and `live|degraded -> ending -> live` resumes

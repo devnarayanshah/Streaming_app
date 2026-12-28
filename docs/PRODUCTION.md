@@ -87,12 +87,15 @@ and revocation lock the channel row, revoke active keys, end any active session
 as `offline` with `error=stream_key_revoked`, then terminate matching MediaMTX
 RTMP/SRT publishers, delete the session worker lease, delete the session's
 Redis media/output bindings (lease first, so a late worker binding refresh
-cannot recreate them), and clear progress state best-effort. The CLI warns and
-exits non-zero if the kick or binding cleanup
-fails; binding cleanup is retried by the reconciler via
-`bindings_deleted_at`, and an authenticated API
-for these actions is later work. In-memory keys that vanish on API restart are
-not used.
+cannot recreate them), and clear progress state best-effort. Publish auth takes
+the same channel lock for its active-key recheck and verifies session activity
+again after writing the Redis binding; the reconciler's per-node orphan sweep
+also kicks MediaMTX paths not bound to an active session after rechecking
+current ownership, covering a publish hook that raced a revocation kick. The
+CLI warns and exits non-zero if the kick or binding cleanup fails; binding
+cleanup is retried by the reconciler via `bindings_deleted_at`, and an
+authenticated API for these actions is later work. In-memory keys that vanish
+on API restart are not used.
 
 ### Publish
 
@@ -143,13 +146,22 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    enqueueing another job. Each API node still runs a reconciler scoped to its
    `MEDIA_NODE_ID` under a Redis compare-and-expire lease as a safety net for
    missed hooks, startup-grace expiry, idle-publisher timeout, and
-   finalization/binding cleanup. The reconciler refreshes the lease every third
-   of its TTL during a running tick without overlapping refreshes; a lost lease
-   stops refreshes and is reacquired on the next tick. Path polling uses
-   paginated `/v3/paths/list` calls (1000 per page, stopping at `pageCount` or
-   a short page, capped at 100 pages), and malformed responses fail without
-   echoing paths or keys. If MediaMTX is unreachable, sessions wait for the
-   next tick rather than flapping offline. Ready `live|degraded` sessions
+   finalization/binding cleanup and orphaned-publisher sweep. The reconciler
+   refreshes the lease every third of its TTL during a running tick without
+   overlapping refreshes; a lost lease stops refreshes and is reacquired on
+   the next tick. Path polling uses paginated `/v3/paths/list` calls (1000 per
+   page, stopping at `pageCount` or a short page, capped at 100 pages) on every
+   tick, including ticks with no active sessions; malformed responses fail
+   without echoing paths or keys. MediaMTX paths not bound to an active
+   session on this node are rechecked against current channel/session/binding
+   state and orphaned publishers are kicked, closing the race where a publish
+   auth hook finishes after a revocation kick; uncertain ownership skips the
+   path and logs only an error name, and kick failures log only
+   `{kicked, failed}` counts, never paths or keys. If MediaMTX is unreachable
+   while active sessions exist, the tick fails and sessions wait for the next
+   tick rather than flapping offline; with no active sessions it logs
+   `failed to list MediaMTX paths` with only the error name and returns after
+   pending binding cleanup. Ready `live|degraded` sessions
    with a known `inboundBytes`/`bytesReceived` are tracked in
    `ingest:progress:<sessionId>` and kicked/finalized as `errored`
    (`ingest_idle`) after `INGEST_IDLE_TIMEOUT_MS` without byte progress; see
@@ -594,6 +606,9 @@ create index stream_sessions_channel_started_idx
 create unique index stream_sessions_one_active_idx
   on stream_sessions (channel_id)
   where status in ('ingesting','transcoding','live','degraded','ending');
+create index stream_sessions_pending_cleanup_idx
+  on stream_sessions (ingest_node, ended_at)
+  where status in ('offline','errored') and bindings_deleted_at is null;
 
 create table webhook_events (
   event_id     text primary key,
@@ -773,10 +788,15 @@ excluded from future claims so they cannot block later jobs; lag and
 dead-letter counts should be alerted. Delivery is at-least-once and worker
 leases deduplicate by session/attempt. Finalized sessions whose worker lease
 or Redis media/output binding deletion failed remain eligible for retry via
-`bindings_deleted_at`, independent of active sessions or MediaMTX
-availability; cleanup deletes the worker lease before the bindings so a late
-worker refresh cannot recreate them and clears progress state best-effort
-(clear failures are logged without blocking the cleanup marker).
+`bindings_deleted_at`, backed by the partial index
+`stream_sessions_pending_cleanup_idx` and independent of active sessions or
+MediaMTX availability; cleanup deletes the worker lease before the bindings so
+a late worker refresh cannot recreate them and clears progress state
+best-effort (clear failures are logged without blocking the cleanup marker).
+The reconciler's orphan sweep also kicks MediaMTX paths not bound to an active
+session on its node after rechecking current channel/session/binding
+ownership, closing the race where a publish auth hook finishes after a
+revocation kick.
 
 MediaMTX's built-in hooks do not carry an event ID, so the event shipper adds
 `eventId`, timestamp, and HMAC signature. The signature is verified over the

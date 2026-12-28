@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { hashStreamKey } from "../../src/channels/keys";
 import type { Db } from "../../src/db/client";
 import type { MediaApi, MediaPublisherKicker } from "../../src/media/client";
 import type { MediaOutputStore } from "../../src/media/output-store";
@@ -565,6 +566,7 @@ describe("reconcileOnce media binding refresh", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(refreshCalls).toEqual([
       { sessionId, ttlSeconds: SESSION_MEDIA_TTL_SECONDS },
@@ -643,6 +645,7 @@ describe("reconcileOnce worker lease detection", () => {
       markedDegraded: 1,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(degraded).toEqual([
       { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
@@ -760,6 +763,7 @@ describe("reconcileOnce worker lease detection", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(pathsGone.degraded).toEqual([]);
   });
@@ -836,6 +840,7 @@ describe("reconcileOnce ingest idle timeout", () => {
       markedDegraded: 0,
       finalized: 1,
       cleanedBindings: 1,
+      orphanedPublishersKicked: 0,
     });
     expect(kickedPaths).toEqual([mediaPath]);
     expect(finalized).toEqual([
@@ -1176,12 +1181,14 @@ describe("reconcileOnce binding cleanup", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(mediaDeleteAttempts).toBe(1);
     expect(outputDeleteAttempts).toBe(1);
     expect(cleaned).toHaveLength(0);
     expect(logs.map((entry) => entry.message)).toEqual([
       "failed to delete media binding",
+      "failed to list MediaMTX paths",
     ]);
 
     const second = await reconcileOnce(deps);
@@ -1189,7 +1196,7 @@ describe("reconcileOnce binding cleanup", () => {
     expect(mediaDeleteAttempts).toBe(2);
     expect(outputDeleteAttempts).toBe(2);
     expect(cleaned).toEqual([{ sessionId, now: fresh }]);
-    expect(mediaApiCalls).toBe(0);
+    expect(mediaApiCalls).toBe(2);
   });
 
   test("leaves cleanup pending when output binding deletion fails after finalize", async () => {
@@ -1265,6 +1272,7 @@ describe("reconcileOnce binding cleanup", () => {
       markedDegraded: 0,
       finalized: 1,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(mediaDeleteAttempts).toBe(1);
     expect(outputDeleteAttempts).toBe(1);
@@ -1279,6 +1287,7 @@ describe("reconcileOnce binding cleanup", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 1,
+      orphanedPublishersKicked: 0,
     });
     expect(mediaDeleteAttempts).toBe(2);
     expect(outputDeleteAttempts).toBe(2);
@@ -1302,7 +1311,7 @@ describe("reconcileOnce binding cleanup", () => {
       publisherKicker: makeKicker(),
       mediaApi: {
         async listPaths() {
-          throw new Error("MediaMTX should not be called");
+          return [];
         },
       },
       workerLeaseStore: makeLeaseInspector(),
@@ -1356,7 +1365,7 @@ describe("reconcileOnce binding cleanup", () => {
       publisherKicker: makeKicker(),
       mediaApi: {
         async listPaths() {
-          throw new Error("MediaMTX should not be called");
+          return [];
         },
       },
       workerLeaseStore: makeLeaseInspector({
@@ -1409,5 +1418,194 @@ describe("reconcileOnce binding cleanup", () => {
       "delete-output",
       "mark-cleaned",
     ]);
+  });
+});
+
+describe("reconcileOnce orphaned publisher cleanup", () => {
+  const channelId = "22222222-2222-4222-8222-222222222222";
+  const streamKey = "a".repeat(32);
+
+  function makeOrphanDeps(overrides: Partial<ReconcileDeps> = {}) {
+    const kickedPaths: string[] = [];
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore(),
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker({
+        async kickPublishers(path) {
+          kickedPaths.push(path);
+          return { matched: 1, kicked: 1, failed: 0 };
+        },
+      }),
+      mediaApi: {
+        async listPaths() {
+          return [{ name: mediaPath, ready: true, inboundBytes: 128 }];
+        },
+      },
+      workerLeaseStore: makeLeaseInspector(),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash(_db, keyHash) {
+          expect(keyHash).toBe(hashStreamKey(streamKey));
+          return channelId;
+        },
+        async findActiveSessionByChannelId() {
+          return null;
+        },
+        ...overrides.services,
+      },
+      ...overrides,
+    };
+    return { deps, kickedPaths, logs };
+  }
+
+  test("kicks a revoked-key path that has no active session binding", async () => {
+    const { deps, kickedPaths, logs } = makeOrphanDeps();
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(1);
+    expect(kickedPaths).toEqual([mediaPath]);
+    expect(logs).toEqual([]);
+  });
+
+  test("does not kick a path claimed by a session created after the active snapshot", async () => {
+    const { deps, kickedPaths } = makeOrphanDeps({
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash() {
+          return channelId;
+        },
+        async findActiveSessionByChannelId() {
+          return { id: sessionId, ingestNode: "media-1" };
+        },
+      },
+    });
+    deps.mediaStore = makeMediaStore({
+      async getSessionMediaPath() {
+        return mediaPath;
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(0);
+    expect(kickedPaths).toEqual([]);
+  });
+
+  test("kicks a path whose channel now points to a different bound path", async () => {
+    const otherSession = "44444444-4444-4444-8444-444444444444";
+    const otherPath = `live/sk_live_${"b".repeat(32)}`;
+    const { deps, kickedPaths } = makeOrphanDeps({
+      mediaApi: {
+        async listPaths() {
+          return [
+            { name: otherPath, ready: true, inboundBytes: 64 },
+            { name: mediaPath, ready: true, inboundBytes: 32 },
+          ];
+        },
+      },
+      services: {
+        async listActiveSessions() {
+          return [
+            {
+              id: otherSession,
+              channelId,
+              status: "live",
+              attempt: 1,
+              startedAt,
+              endingAt: null,
+              lastEventAt: null,
+            },
+          ];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash() {
+          return channelId;
+        },
+        async findActiveSessionByChannelId() {
+          return { id: otherSession, ingestNode: "media-1" };
+        },
+        async markSessionEnding() {
+          return false;
+        },
+      },
+    });
+    deps.mediaStore = makeMediaStore({
+      async getSessionMediaPath() {
+        return otherPath;
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(1);
+    expect(kickedPaths).toEqual([mediaPath]);
+  });
+
+  test("skips the kick when path ownership cannot be checked", async () => {
+    const { deps, kickedPaths, logs } = makeOrphanDeps({
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash() {
+          throw new Error(`db failed for ${mediaPath}`);
+        },
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(0);
+    expect(kickedPaths).toEqual([]);
+    expect(logs).toEqual([
+      {
+        message: "failed to check MediaMTX path ownership",
+        meta: { name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+  });
+
+  test("logs bounded metadata when kicking an orphaned publisher fails", async () => {
+    const { deps, logs } = makeOrphanDeps({
+      publisherKicker: makeKicker({
+        async kickPublishers() {
+          return { matched: 1, kicked: 0, failed: 1 };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(0);
+    expect(logs).toEqual([
+      {
+        message: "failed to kick orphaned publisher",
+        meta: { kicked: 0, failed: 1 },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
   });
 });

@@ -123,7 +123,10 @@ worker ladder; never run both HLS outputs on one path.
    active session in the same Postgres transaction (`offline`,
    `error=stream_key_revoked`), then kicks matching MediaMTX RTMP/SRT
    publishers and cleans the session's worker lease, Redis media/output
-   bindings, and best-effort progress state. A stream is the
+   bindings, and best-effort progress state. The reconciler also kicks any
+   MediaMTX path not bound to an active session on its node, closing the
+   narrow race where a publish auth hook returns just after the revocation
+   kick. A stream is the
    channel's broadcast metadata; a stream session is one actual ingest run.
 2. OBS publishes to MediaMTX (`rtmp://.../live/<key>` or
    `srt://...?streamid=publish:live/<key>`). MediaMTX calls the API auth hook
@@ -178,15 +181,21 @@ worker ladder; never run both HLS outputs on one path.
    then finalizes the session `errored` with `ingest_idle` (a kick exception
    or non-zero failure count leaves the session active for retry next tick).
    Missing byte counts or progress-store read errors are logged with bounded
-   metadata and never trigger idle finalization. The reconciler also extends
+   metadata and never trigger idle finalization. Paths in MediaMTX that are not
+   bound by an active session on this node are re-checked against current
+   channel/session/binding state and orphaned publishers are kicked (skipping
+   or logging bounded errors when ownership cannot be verified; the path is
+   never logged). The reconciler also extends
    active valid bindings' TTL with a non-creating `EXPIRE` (failures are logged
    with bounded metadata and do not stop reconciliation). Finalized sessions whose
-   Redis bindings; cleanup deletes `worker:lease:<sessionId>` before the
+   binding cleanup previously failed are retried even when there are no active
+   sessions or MediaMTX is unavailable (the pending-cleanup query is backed by a
+   partial index on `stream_sessions`); cleanup deletes
+   `worker:lease:<sessionId>` before the
    bindings so a late worker publish/refresh CAS cannot recreate them. A
    failed lease deletion keeps cleanup pending and is retried on later passes
    (marked with `bindings_deleted_at` only after the lease and both bindings
-   are deleted), even when there are no active sessions or MediaMTX is
-   unavailable; progress state is cleared during cleanup, and a clear failure
+   are deleted); progress state is cleared during cleanup, and a clear failure
    is logged without blocking the cleanup marker.
 5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
    and publishes each job to the Redis Stream `stream:jobs` (approximate
@@ -323,7 +332,7 @@ segments or manifests in the database.
 | `channels` | Channel identity and metadata | Owns persistent stream keys; owner/user link added with auth later |
 | `stream_keys` | Ingest credentials | Store a hash, not the raw key; support revoke + rotation; key shown once |
 | `streams` | Logical stream (creator's broadcast) | Title, watch page, timestamps; does not mint a key per call |
-| `stream_sessions` | One ingest run | Codec/resolution/fps source info, ingest/media node, attempt, status, error, timestamps; `ending_at` marks the disconnect grace window; `last_event_at` rejects stale/out-of-order signed hook events; one active per channel |
+| `stream_sessions` | One ingest run | Codec/resolution/fps source info, ingest/media node, attempt, status, error, timestamps; `ending_at` marks the disconnect grace window; `last_event_at` rejects stale/out-of-order signed hook events; one active per channel; partial index on `(ingest_node, ended_at)` for pending binding cleanup |
 | `webhook_events` | Dedupe/audit of signed ingest hooks | `event_id` primary key; `payload` stores sanitized metadata (`type`, `at`, `path_hash`, `channel_id`, `session_id`, `outcome`) and never the raw path/stream key; `processed_at` is indexed and the hourly cleanup deletes processed rows older than `WEBHOOK_EVENT_RETENTION_MS` (default 30 days) in `FOR UPDATE SKIP LOCKED` batches, never unprocessed rows; event shipper supplies event IDs because MediaMTX does not |
 | `outbox` | Reliable side effects (e.g. enqueue transcode job) | Written in the same transaction as `ingesting -> live`; dispatcher claims with `FOR UPDATE SKIP LOCKED` and retries to Redis; hourly cleanup deletes terminal rows whose `published_at` or `failed_at` is older than `OUTBOX_RETENTION_MS` (default 7 days) |
 | `recordings` | VOD metadata (later) | Unique per session; object storage keys, duration, status |
@@ -538,7 +547,8 @@ should become an integration test or a runbook item as the feature lands.
 - Bad, revoked, or leaked key: reject at auth hook; rotation/revocation ends
   the active session, kicks matching MediaMTX RTMP/SRT publishers via the
   control API, and cleans Redis bindings (retrying cleanup through
-  `bindings_deleted_at`; the CLI warns/exits non-zero if a kick fails).
+  `bindings_deleted_at`; the CLI warns/exits non-zero if a kick fails); the
+  reconciler kicks any MediaMTX path left unbound on its node.
 - Unsupported codec/container, VFR, interlaced, rotated, odd dimensions,
   10-bit/HDR: inspect with ffprobe; normalize or reject with a clear error.
 - Missing audio, 5.1 audio, multiple audio tracks: generate silent audio,

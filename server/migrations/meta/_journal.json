@@ -43,6 +43,13 @@
       "when": 1798208448504,
       "tag": "0005_legal_karnak",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798355213732,
+      "tag": "0006_pending_binding_cleanup_index",
+      "breakpoints": true
     }
   ]
 }

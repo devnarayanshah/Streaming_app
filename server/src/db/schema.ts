@@ -114,6 +114,11 @@ export const streamSessions = pgTable(
     uniqueIndex("stream_sessions_one_active_idx")
       .on(table.channelId)
       .where(sql`status in ('ingesting','transcoding','live','degraded','ending')`),
+    index("stream_sessions_pending_cleanup_idx")
+      .on(table.ingestNode, table.endedAt)
+      .where(
+        sql`status in ('offline','errored') and bindings_deleted_at is null`,
+      ),
     check(
       "stream_sessions_status_check",
       sql`status in ('ingesting','transcoding','live','degraded','ending','offline','errored')`,

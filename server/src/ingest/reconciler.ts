@@ -321,6 +321,7 @@ async function cleanupSessionBindings(
     try {
       await services.markSessionBindingsCleaned(deps.db, sessionId, now);
     } catch (error) {
+      ok = false;
       deps.log?.("failed to mark session bindings cleaned", {
         sessionId,
         name: error instanceof Error ? error.name : "unknown",

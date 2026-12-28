@@ -190,10 +190,10 @@ source-quality passthrough. It validates the full lifecycle without a worker:
    time, a signed `ready` hook (or the reconciler fallback) resumes
    `ending -> live` with the same session/attempt. Otherwise the reconciler
    finalizes `offline`, deletes the Redis media/output mappings and progress
-   state (retrying failed media/output deletions on later passes via
-   `bindings_deleted_at`; progress clear failures are logged without blocking
-   the marker), and the origin returns `404` for that session. Reconnects
-   after grace create a new session.
+   state (retrying failed media/output deletions or cleanup marker updates on
+   later passes via `bindings_deleted_at`; progress clear failures are logged
+   without blocking the marker), and the origin returns `404` for that session.
+   Reconnects after grace create a new session.
 
 **Worker lease contract (implemented in the API and consumed by `worker/`):**
 
@@ -206,7 +206,10 @@ source-quality passthrough. It validates the full lifecycle without a worker:
   idempotent for the same worker/attempt, returns `{fence, ttlMs}`; rejects
   missing/non-active sessions (`404 session_not_found`, `409
   session_not_active`), attempt mismatch (`409 attempt_mismatch`), and another
-  owner (`409 lease_conflict`). A new owner increments the fencing counter.
+  owner (`409 lease_conflict`). After the Redis acquire it re-checks the
+  session and releases the acquired lease before rejecting if finalization,
+  key revocation, or an attempt change committed concurrently. A new owner
+  increments the fencing counter.
 - `POST /internal/workers/heartbeat` with
   `{sessionId, attempt, workerId, fence}` refreshes the TTL; stale tokens or
   expired leases return `409 lease_lost`.
@@ -271,7 +274,8 @@ source-quality passthrough. It validates the full lifecycle without a worker:
   finalization. Logs include only the session ID and bounded metadata (error
   name or match/failure counts), never path or key.
 - Binding cleanup clears the progress key; a clear failure is logged without
-  blocking `bindings_deleted_at`.
+  blocking `bindings_deleted_at`, while a failed cleanup marker update keeps
+  cleanup pending for retry.
 
 **Retention cleanup contract (implemented in the API):**
 
@@ -787,12 +791,13 @@ Permanent `invalid_payload` failures and exhausted rows set `failed_at` and are
 excluded from future claims so they cannot block later jobs; lag and
 dead-letter counts should be alerted. Delivery is at-least-once and worker
 leases deduplicate by session/attempt. Finalized sessions whose worker lease
-or Redis media/output binding deletion failed remain eligible for retry via
-`bindings_deleted_at`, backed by the partial index
-`stream_sessions_pending_cleanup_idx` and independent of active sessions or
-MediaMTX availability; cleanup deletes the worker lease before the bindings so
-a late worker refresh cannot recreate them and clears progress state
-best-effort (clear failures are logged without blocking the cleanup marker).
+or Redis media/output binding deletion failed, or whose cleanup marker update
+failed, remain eligible for retry via `bindings_deleted_at`, backed by the
+partial index `stream_sessions_pending_cleanup_idx` and independent of active
+sessions or MediaMTX availability; cleanup deletes the worker lease before the
+bindings so a late worker refresh cannot recreate them and clears progress
+state best-effort (clear failures are logged without blocking the cleanup
+marker).
 The reconciler's orphan sweep also kicks MediaMTX paths not bound to an active
 session on its node after rechecking current channel/session/binding
 ownership, closing the race where a publish auth hook finishes after a

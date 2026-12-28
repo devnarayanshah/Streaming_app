@@ -490,9 +490,9 @@ cap, `OUTBOX_MAX_ATTEMPTS=10`) via `next_attempt_at`; permanent
 `failed_at` and excluded from pending selection so a bad row cannot block
 later jobs. Reconciler binding cleanup (media + output) is deferred-retried
 with `bindings_deleted_at`, including when there are no active sessions or
-MediaMTX is down, and marked cleaned only after both deletions succeed;
-progress state is cleared too, and clear failures are logged without blocking
-the marker.
+MediaMTX is down, and marked cleaned only after both deletions succeed; a
+failed cleanup marker update keeps it pending for retry. Progress state is
+cleared too, and clear failures are logged without blocking the marker.
 The fake worker consumes group `workers`, acquires `/internal/workers/lease`,
 heartbeats every `WORKER_LEASE_TTL_MS / 3` (capped at 2s), resolves the
 session's internal binding from `hls:session:<sessionId>` without logging it,

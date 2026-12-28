@@ -432,8 +432,11 @@ endpoint keys leases by `worker:lease:<sessionId>` with a monotonic
 `worker:fence:<sessionId>` counter in Redis and updates a
 `worker:lease-seen:<sessionId>` activity timestamp atomically in the same Lua
 scripts. Acquire rejects missing/inactive sessions, attempt mismatches, and
-conflicting workers; the lease TTL is `WORKER_LEASE_TTL_MS`. The non-mutating
-status check verifies the exact owner/attempt/fence without extending the TTL,
+conflicting workers; it re-checks session state after taking the Redis lease
+and releases the lease before rejecting if finalization, key revocation, or an
+attempt change committed concurrently. The lease TTL is
+`WORKER_LEASE_TTL_MS`. The non-mutating status check verifies the exact
+owner/attempt/fence without extending the TTL,
 then conditionally updates `live|degraded -> degraded` with a bounded error code
 (`preflight_rejected`, `probe_failed`, or `transcoder_failed`). The reconciler
 also inspects each live session's lease and marks `live -> degraded` with
@@ -590,7 +593,8 @@ progress-store read errors
 never guess idle and are logged with bounded metadata only (session ID plus
 error name/counts, never the media path or key). Binding cleanup removes the
 progress key best-effort; a clear failure is logged without blocking
-`bindings_deleted_at`. The reconciler lists MediaMTX paths with paginated
+`bindings_deleted_at`, while a failed cleanup marker update keeps cleanup
+pending for retry. The reconciler lists MediaMTX paths with paginated
 `/v3/paths/list` calls (`page=0..`, 1000 per page, stopping at `pageCount` or a
 short page and capped at 100 pages) on every tick, including ticks with no
 active sessions; malformed responses fail with a generic

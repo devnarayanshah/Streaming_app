@@ -109,15 +109,47 @@ export function createWorkerLeaseService(deps: WorkerLeaseDeps): WorkerLeaseServ
         return leaseError(409, "lease_conflict", "Session is leased by another worker");
       }
 
+      const token = {
+        sessionId: input.sessionId,
+        attempt: input.attempt,
+        workerId: input.workerId,
+        fence: acquired.fence,
+      };
+      const releaseAcquired = async () => {
+        try {
+          await deps.leaseStore.release(token);
+        } catch {
+          // The rejected worker never sees the fence, so an unreleased lease
+          // expires on its own TTL instead of blocking a terminal response.
+        }
+      };
+
+      // Finalization or key revocation can commit between the initial read and
+      // the Redis acquire. Re-check after acquiring so a session that just
+      // ended does not keep a stray lease or receive a fencing token.
+      let current: WorkerSession | null;
+      try {
+        current = await deps.findSession(input.sessionId);
+      } catch (error) {
+        await releaseAcquired();
+        throw error;
+      }
+      if (!current) {
+        await releaseAcquired();
+        return leaseError(404, "session_not_found", "Session not found");
+      }
+      if (!activeStatuses.includes(current.status)) {
+        await releaseAcquired();
+        return leaseError(409, "session_not_active", "Session is not active");
+      }
+      if (current.attempt !== input.attempt) {
+        await releaseAcquired();
+        return leaseError(409, "attempt_mismatch", "Job attempt does not match session");
+      }
+
       return {
         ok: true,
-        lease: {
-          sessionId: input.sessionId,
-          attempt: input.attempt,
-          workerId: input.workerId,
-          fence: acquired.fence,
-          ttlMs: deps.leaseTtlMs,
-        },
+        lease: { ...token, ttlMs: deps.leaseTtlMs },
       };
     },
 

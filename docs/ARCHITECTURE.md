@@ -193,10 +193,11 @@ worker ladder; never run both HLS outputs on one path.
    partial index on `stream_sessions`); cleanup deletes
    `worker:lease:<sessionId>` before the
    bindings so a late worker publish/refresh CAS cannot recreate them. A
-   failed lease deletion keeps cleanup pending and is retried on later passes
-   (marked with `bindings_deleted_at` only after the lease and both bindings
-   are deleted); progress state is cleared during cleanup, and a clear failure
-   is logged without blocking the cleanup marker.
+   failed lease deletion, binding deletion, or cleanup marker update keeps
+   cleanup pending and is retried on later passes (marked with
+   `bindings_deleted_at` only after the lease and both bindings are deleted);
+   progress state is cleared during cleanup, and a clear failure is logged
+   without blocking the cleanup marker.
 5. The outbox dispatcher claims due pending rows with `FOR UPDATE SKIP LOCKED`
    and publishes each job to the Redis Stream `stream:jobs` (approximate
    `MAXLEN ~ 100000` retention) with a payload that includes IDs/attempt/ingest
@@ -376,8 +377,10 @@ and the `MEDIA_HOOK_SECRET` query secret, and enforces publish key checks and
 private-IP checks per action. The worker lease endpoints require the
 `x-worker-secret` header (`WORKER_HOOK_SECRET`) and a private peer address;
 acquire rejects missing/non-active sessions, attempt mismatches, and lease
-conflicts, heartbeat/release reject stale fencing tokens as `lease_lost`, and
-status reports require a live/degraded session, matching attempt, and the
+conflicts, re-checks the session after acquiring and releases the lease before
+rejecting if finalization, key revocation, or an attempt change won
+concurrently, heartbeat/release reject stale fencing tokens as `lease_lost`,
+and status reports require a live/degraded session, matching attempt, and the
 current lease owner/attempt/fence before applying a bounded degradation reason.
 Signed ingest hooks require the `x-event-timestamp` header (Unix seconds) and
 `x-event-signature` header (hex HMAC-SHA256 over `<timestamp>.<raw body>` using

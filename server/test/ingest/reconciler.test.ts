@@ -1294,6 +1294,56 @@ describe("reconcileOnce binding cleanup", () => {
     expect(markCleanedCalls).toBe(1);
   });
 
+  test("keeps cleanup pending and retries when marking bindings cleaned fails", async () => {
+    let marked = false;
+    let markAttempts = 0;
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore(),
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker(),
+      mediaApi: {
+        async listPaths() {
+          return [];
+        },
+      },
+      workerLeaseStore: makeLeaseInspector(),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return marked ? [] : [{ id: sessionId }];
+        },
+        async markSessionBindingsCleaned() {
+          markAttempts += 1;
+          if (markAttempts === 1) throw new Error(`db failed for ${mediaPath}`);
+          marked = true;
+        },
+      },
+    };
+
+    const first = await reconcileOnce(deps);
+    expect(first.cleanedBindings).toBe(0);
+    expect(markAttempts).toBe(1);
+    expect(logs).toEqual([
+      {
+        message: "failed to mark session bindings cleaned",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+
+    const second = await reconcileOnce(deps);
+    expect(second.cleanedBindings).toBe(1);
+    expect(markAttempts).toBe(2);
+  });
+
   test("logs a progress clear failure without blocking the cleanup marker", async () => {
     const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
     const cleaned: string[] = [];

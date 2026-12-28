@@ -125,6 +125,68 @@ describe("worker lease service acquire", () => {
       });
     }
   });
+
+  test("re-checks the session after acquiring and releases on a finalization race", async () => {
+    const leaseStore = new FakeLeaseStore();
+    leaseStore.acquireResult = { ok: true, fence: 7, reused: false };
+    const sessions: Array<WorkerSession | null> = [
+      { id: sessionId, status: "live", attempt: 1 },
+      { id: sessionId, status: "offline", attempt: 1 },
+    ];
+    const service = createWorkerLeaseService({
+      findSession: async () => sessions.shift() ?? null,
+      leaseStore,
+      leaseTtlMs: 15_000,
+      markSessionDegraded: async () => true,
+    });
+
+    expect(
+      await service.acquire({ sessionId, attempt: 1, workerId: "worker-a" }),
+    ).toMatchObject({ ok: false, status: 409, code: "session_not_active" });
+    expect(leaseStore.acquireCalls).toHaveLength(1);
+    expect(leaseStore.releaseCalls).toEqual([
+      { sessionId, attempt: 1, workerId: "worker-a", fence: 7 },
+    ]);
+  });
+
+  test("releases the acquired lease when the re-check changes attempt or fails", async () => {
+    const leaseStore = new FakeLeaseStore();
+    leaseStore.acquireResult = { ok: true, fence: 8, reused: false };
+    const sessions: Array<WorkerSession | null> = [
+      { id: sessionId, status: "live", attempt: 1 },
+      { id: sessionId, status: "live", attempt: 2 },
+    ];
+    const rechecked = createWorkerLeaseService({
+      findSession: async () => sessions.shift() ?? null,
+      leaseStore,
+      leaseTtlMs: 15_000,
+      markSessionDegraded: async () => true,
+    });
+
+    expect(
+      await rechecked.acquire({ sessionId, attempt: 1, workerId: "worker-a" }),
+    ).toMatchObject({ ok: false, status: 409, code: "attempt_mismatch" });
+    expect(leaseStore.releaseCalls).toEqual([
+      { sessionId, attempt: 1, workerId: "worker-a", fence: 8 },
+    ]);
+
+    let calls = 0;
+    const failing = createWorkerLeaseService({
+      findSession: async () => {
+        calls += 1;
+        if (calls === 1) return { id: sessionId, status: "live", attempt: 1 };
+        throw new Error("database unavailable");
+      },
+      leaseStore,
+      leaseTtlMs: 15_000,
+      markSessionDegraded: async () => true,
+    });
+
+    await expect(
+      failing.acquire({ sessionId, attempt: 1, workerId: "worker-a" }),
+    ).rejects.toThrow("database unavailable");
+    expect(leaseStore.releaseCalls).toHaveLength(2);
+  });
 });
 
 describe("worker lease service renew and release", () => {

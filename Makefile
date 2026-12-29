@@ -15,7 +15,7 @@
 
 COMPOSE ?= docker compose
 
-.PHONY: help dev dev-fg prod prod-fg stop dev-down prod-down down clean logs ps config
+.PHONY: help dev dev-fg prod prod-fg stop dev-down prod-down down clean logs ps config validate
 
 help:
 	@printf '%s\n' \
@@ -30,7 +30,8 @@ help:
 		'make clean     Stop all containers and delete volumes' \
 		'make logs      Follow logs from the running stack' \
 		'make ps        Show container status' \
-		'make config    Print the resolved Compose config'
+		'make config    Print the resolved Compose config' \
+		'make validate  Check shell syntax and Compose config'
 
 dev:
 	$(COMPOSE) --profile dev up -d --build
@@ -67,3 +68,18 @@ ps:
 
 config:
 	$(COMPOSE) --profile dev --profile prod config
+
+# `make validate` must work from a fresh checkout without a populated .env,
+# while still honoring real values exported in the environment. Compose still
+# requires these variables at runtime; placeholders are only for this check.
+validate:
+	@find . -path '*/node_modules' -prune -o -type f -name '*.sh' -print0 | xargs -0 -r -n1 sh -n
+	@POSTGRES_DB="$${POSTGRES_DB:-streamingapp}" \
+		POSTGRES_USER="$${POSTGRES_USER:-streamingapp}" \
+		POSTGRES_PASSWORD="$${POSTGRES_PASSWORD:-validate-placeholder}" \
+		REDIS_PASSWORD="$${REDIS_PASSWORD:-validate-placeholder}" \
+		MEDIA_HOOK_SECRET="$${MEDIA_HOOK_SECRET:-validate-placeholder}" \
+		MEDIA_EVENT_SECRET="$${MEDIA_EVENT_SECRET:-validate-placeholder}" \
+		WORKER_HOOK_SECRET="$${WORKER_HOOK_SECRET:-validate-placeholder}" \
+		PLAYBACK_TOKEN_SECRET="$${PLAYBACK_TOKEN_SECRET:-validate-placeholder}" \
+		$(COMPOSE) --profile dev --profile prod config --quiet

@@ -155,15 +155,18 @@ export function contentTypeFor(file: string): string {
 
 export function cacheControlFor(
   file: string,
-  options: { workerOutput?: boolean } = {},
+  options: { workerOutput?: boolean; authenticated?: boolean } = {},
 ): string {
   if (file.toLowerCase().endsWith(".m3u8")) {
     return "no-cache, no-store, must-revalidate";
   }
+  // Cookie-authorized media must not be stored in shared caches that ignore
+  // cookies in their key; browser-private caching still works.
+  const visibility = options.authenticated ? "private" : "public";
   if (options.workerOutput) {
-    return "public, max-age=31536000, immutable";
+    return `${visibility}, max-age=31536000, immutable`;
   }
-  return "public, max-age=300";
+  return `${visibility}, max-age=300`;
 }
 
 export type ByteRange = {

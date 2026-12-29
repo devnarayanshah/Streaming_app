@@ -12,6 +12,17 @@ export class RedisMediaStore implements MediaStore {
     return this.redis.get(sessionMediaKey(sessionId));
   }
 
+  async refreshSessionMediaPath(
+    sessionId: string,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const result = await this.redis.expire(
+      sessionMediaKey(sessionId),
+      ttlSeconds,
+    );
+    return result === 1;
+  }
+
   async deleteSessionMediaPath(sessionId: string): Promise<void> {
     await this.redis.del(sessionMediaKey(sessionId));
   }

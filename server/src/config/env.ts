@@ -13,6 +13,8 @@ export type Config = {
     srt: string;
   };
   publicHlsBaseUrl: string;
+  playbackTokenSecret: string;
+  playbackTokenTtlMs: number;
   corsOrigins: string[];
   mediaHookSecret: string;
   mediaEventSecret: string;
@@ -28,6 +30,10 @@ export type Config = {
   workerHookSecret: string;
   workerLeaseTtlMs: number;
   workerLeaseGraceMs: number;
+  runRetentionCleanup: boolean;
+  retentionCleanupIntervalMs: number;
+  webhookEventRetentionMs: number;
+  outboxRetentionMs: number;
 };
 
 const emptyToUndefined = (value: unknown) => (value === "" ? undefined : value);
@@ -36,6 +42,22 @@ const stripTrailingSlashes = (value: string) => value.replace(/\/+$/, "");
 function parseUrlWithProtocols(value: string, protocols: string[]): boolean {
   try {
     return protocols.includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
+function isBareHttpOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === ""
+    );
   } catch {
     return false;
   }
@@ -56,6 +78,11 @@ const httpUrlSchema = z
   .refine((value) => parseUrlWithProtocols(value, ["http:", "https:"]), "must be an http(s) URL")
   .transform(stripTrailingSlashes);
 
+const httpOriginSchema = z
+  .string()
+  .refine(isBareHttpOrigin, "must be a bare http(s) origin")
+  .transform((value) => new URL(value).origin);
+
 const ingestUrlSchema = (protocols: string[]) =>
   z.string().refine(
     (value) => parseUrlWithProtocols(value, protocols),
@@ -72,7 +99,7 @@ const csvOriginsSchema = z.preprocess(
       .filter(Boolean)
       .map(stripTrailingSlashes);
   },
-  z.array(httpUrlSchema).min(1).default(["http://localhost:3000"]),
+  z.array(httpOriginSchema).min(1).default(["http://localhost:3000"]),
 );
 
 const envSchema = z.object({
@@ -98,6 +125,11 @@ const envSchema = z.object({
   PUBLIC_HLS_BASE_URL: z.preprocess(
     emptyToUndefined,
     httpUrlSchema.default("http://localhost:8080/hls"),
+  ),
+  PLAYBACK_TOKEN_SECRET: z.string().min(32, "must be at least 32 characters"),
+  PLAYBACK_TOKEN_TTL_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(10_000).max(3_600_000).default(120_000),
   ),
   CORS_ORIGINS: csvOriginsSchema,
   MEDIA_HOOK_SECRET: z.string().min(32, "must be at least 32 characters"),
@@ -144,6 +176,22 @@ const envSchema = z.object({
     emptyToUndefined,
     z.coerce.number().int().min(0).max(300_000).default(30_000),
   ),
+  RUN_RETENTION_CLEANUP: z.preprocess(
+    emptyToUndefined,
+    z.enum(["true", "false"]).default("true"),
+  ),
+  RETENTION_CLEANUP_INTERVAL_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(1000).max(86_400_000).default(3_600_000),
+  ),
+  WEBHOOK_EVENT_RETENTION_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(60_000).max(31_536_000_000).default(2_592_000_000),
+  ),
+  OUTBOX_RETENTION_MS: z.preprocess(
+    emptyToUndefined,
+    z.coerce.number().int().min(60_000).max(31_536_000_000).default(604_800_000),
+  ),
 });
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -167,6 +215,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       srt: value.PUBLIC_INGEST_SRT_URL,
     },
     publicHlsBaseUrl: value.PUBLIC_HLS_BASE_URL,
+    playbackTokenSecret: value.PLAYBACK_TOKEN_SECRET,
+    playbackTokenTtlMs: value.PLAYBACK_TOKEN_TTL_MS,
     corsOrigins: value.CORS_ORIGINS,
     mediaHookSecret: value.MEDIA_HOOK_SECRET,
     mediaEventSecret: value.MEDIA_EVENT_SECRET,
@@ -182,5 +232,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     workerHookSecret: value.WORKER_HOOK_SECRET,
     workerLeaseTtlMs: value.WORKER_LEASE_TTL_MS,
     workerLeaseGraceMs: value.WORKER_LEASE_GRACE_MS,
+    runRetentionCleanup: value.RUN_RETENTION_CLEANUP === "true",
+    retentionCleanupIntervalMs: value.RETENTION_CLEANUP_INTERVAL_MS,
+    webhookEventRetentionMs: value.WEBHOOK_EVENT_RETENTION_MS,
+    outboxRetentionMs: value.OUTBOX_RETENTION_MS,
   };
 }

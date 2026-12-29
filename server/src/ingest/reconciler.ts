@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { hashStreamKey } from "../channels/keys";
+import { findChannelIdByKeyHash } from "../channels/service";
 import type { StreamSessionStatus } from "../db/schema";
 import type { Db } from "../db/client";
 import type { ReconcilerLock } from "../media/lock";
 import type { MediaApi, MediaPublisherKicker } from "../media/client";
 import type { MediaOutputStore } from "../media/output-store";
 import type { MediaProgressStore } from "../media/progress-store";
-import type { MediaStore } from "../media/store";
+import { SESSION_MEDIA_TTL_SECONDS, type MediaStore } from "../media/store";
 import {
   finalizeSession,
+  findActiveSessionByChannelId,
   listActiveSessions,
   listSessionsPendingBindingCleanup,
   markSessionBindingsCleaned,
@@ -16,7 +19,7 @@ import {
   markSessionLive,
 } from "../streams/service";
 import type { WorkerLeaseInspector } from "../workers/lease";
-import { isValidMediaPath } from "./auth";
+import { isValidMediaPath, parsePublishStreamKey } from "./auth";
 
 const INGEST_STARTUP_GRACE_MS = 20_000;
 export const DEFAULT_RECONNECT_GRACE_MS = 15_000;
@@ -150,6 +153,11 @@ export function planSessionReconciliation(input: ReconciliationInput): Reconcili
   return { action: "none" };
 }
 
+export type ActiveSessionLookup = (
+  db: Db,
+  channelId: string,
+) => Promise<{ id: string; ingestNode: string | null } | null>;
+
 export type ReconcileServices = {
   listActiveSessions: typeof listActiveSessions;
   listSessionsPendingBindingCleanup: typeof listSessionsPendingBindingCleanup;
@@ -158,6 +166,8 @@ export type ReconcileServices = {
   markSessionDegraded: typeof markSessionDegraded;
   finalizeSession: typeof finalizeSession;
   markSessionBindingsCleaned: typeof markSessionBindingsCleaned;
+  findChannelIdByKeyHash: typeof findChannelIdByKeyHash;
+  findActiveSessionByChannelId: ActiveSessionLookup;
 };
 
 const defaultReconcileServices: ReconcileServices = {
@@ -168,6 +178,8 @@ const defaultReconcileServices: ReconcileServices = {
   markSessionDegraded,
   finalizeSession,
   markSessionBindingsCleaned,
+  findChannelIdByKeyHash,
+  findActiveSessionByChannelId,
 };
 
 export type ReconcileDeps = {
@@ -195,7 +207,69 @@ export type ReconcileSummary = {
   markedDegraded: number;
   finalized: number;
   cleanedBindings: number;
+  orphanedPublishersKicked: number;
 };
+
+type PathOwnership = "owned" | "orphan" | "unknown";
+
+// A publisher can finish the auth hook after a concurrent key revocation has
+// already run its one-shot kick. Ownership is re-checked from current DB/Redis
+// state for any MediaMTX path not bound by the active-session snapshot.
+async function checkPathOwnership(
+  deps: ReconcileDeps,
+  services: ReconcileServices,
+  path: string,
+): Promise<PathOwnership> {
+  const streamKey = parsePublishStreamKey(path);
+  if (!streamKey) return "unknown";
+  try {
+    const channelId = await services.findChannelIdByKeyHash(
+      deps.db,
+      hashStreamKey(streamKey),
+    );
+    if (!channelId) return "orphan";
+    const session = await services.findActiveSessionByChannelId(deps.db, channelId);
+    if (!session || session.ingestNode !== deps.nodeId) return "orphan";
+    const boundPath = await deps.mediaStore.getSessionMediaPath(session.id);
+    return boundPath === path ? "owned" : "orphan";
+  } catch (error) {
+    deps.log?.("failed to check MediaMTX path ownership", {
+      name: error instanceof Error ? error.name : "unknown",
+    });
+    return "unknown";
+  }
+}
+
+async function kickOrphanedPublishers(
+  deps: ReconcileDeps,
+  services: ReconcileServices,
+  summary: ReconcileSummary,
+  paths: Array<{ name: string }>,
+  boundPaths: Set<string>,
+): Promise<void> {
+  for (const path of paths) {
+    if (boundPaths.has(path.name) || !isValidMediaPath(path.name)) continue;
+    if ((await checkPathOwnership(deps, services, path.name)) !== "orphan") continue;
+
+    let match: { kicked: number; failed: number } | null = null;
+    try {
+      const result = await deps.publisherKicker.kickPublishers(path.name);
+      match = { kicked: result.kicked, failed: result.failed };
+      if (result.kicked > 0) summary.orphanedPublishersKicked += 1;
+    } catch (error) {
+      deps.log?.("failed to kick orphaned publisher", {
+        name: error instanceof Error ? error.name : "unknown",
+      });
+      continue;
+    }
+    if (match.failed > 0) {
+      deps.log?.("failed to kick orphaned publisher", {
+        kicked: match.kicked,
+        failed: match.failed,
+      });
+    }
+  }
+}
 
 async function cleanupSessionBindings(
   deps: ReconcileDeps,
@@ -204,6 +278,17 @@ async function cleanupSessionBindings(
   now: Date,
 ): Promise<boolean> {
   let ok = true;
+  // Invalidate worker ownership first: the output binding CAS requires this
+  // lease, so a late worker refresh cannot recreate bindings after cleanup.
+  try {
+    await deps.workerLeaseStore.deleteLease(sessionId);
+  } catch (error) {
+    ok = false;
+    deps.log?.("failed to delete worker lease", {
+      sessionId,
+      name: error instanceof Error ? error.name : "unknown",
+    });
+  }
   try {
     await deps.mediaStore.deleteSessionMediaPath(sessionId);
   } catch (error) {
@@ -236,6 +321,7 @@ async function cleanupSessionBindings(
     try {
       await services.markSessionBindingsCleaned(deps.db, sessionId, now);
     } catch (error) {
+      ok = false;
       deps.log?.("failed to mark session bindings cleaned", {
         sessionId,
         name: error instanceof Error ? error.name : "unknown",
@@ -257,6 +343,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     markedDegraded: 0,
     finalized: 0,
     cleanedBindings: 0,
+    orphanedPublishersKicked: 0,
   };
   const sessions = await services.listActiveSessions(deps.db, deps.nodeId);
   const now = deps.now?.() ?? new Date();
@@ -276,20 +363,47 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     }
   }
 
-  if (sessions.length === 0) {
+  let paths: Awaited<ReturnType<MediaApi["listPaths"]>>;
+  try {
+    paths = await deps.mediaApi.listPaths();
+  } catch (error) {
+    // If MediaMTX is unreachable, let the error bubble up and leave active
+    // sessions untouched. Pending binding cleanup above still runs either way.
+    if (sessions.length > 0) throw error;
+    deps.log?.("failed to list MediaMTX paths", {
+      name: error instanceof Error ? error.name : "unknown",
+    });
     return summary;
   }
 
-  // If MediaMTX is unreachable, let the error bubble up and leave active
-  // sessions untouched. Marking streams offline during a control-plane blip
-  // would be worse than waiting one more cycle.
-  const paths = await deps.mediaApi.listPaths();
+  if (sessions.length === 0) {
+    await kickOrphanedPublishers(deps, services, summary, paths, new Set());
+    return summary;
+  }
+
   const pathByName = new Map(paths.map((path) => [path.name, path]));
+  const boundPaths = new Set<string>();
 
   for (const session of sessions) {
     summary.checked += 1;
     const mediaPath = await deps.mediaStore.getSessionMediaPath(session.id);
     const validBinding = mediaPath !== null && isValidMediaPath(mediaPath);
+    // Keep long-running sessions addressable past the initial binding TTL.
+    // EXPIRE is non-creating, so this never races cleanup into a stale key.
+    if (validBinding && mediaPath) {
+      boundPaths.add(mediaPath);
+      try {
+        await deps.mediaStore.refreshSessionMediaPath(
+          session.id,
+          SESSION_MEDIA_TTL_SECONDS,
+        );
+      } catch (error) {
+        deps.log?.("failed to refresh media binding", {
+          sessionId: session.id,
+          name: error instanceof Error ? error.name : "unknown",
+        });
+      }
+    }
     const boundPath = validBinding ? mediaPath : null;
     const pathState = boundPath ? pathByName.get(boundPath) : undefined;
     const mediaPathReady = pathState?.ready === true;
@@ -411,6 +525,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileSumma
     }
   }
 
+  await kickOrphanedPublishers(deps, services, summary, paths, boundPaths);
   return summary;
 }
 
@@ -435,6 +550,8 @@ export function startReconciler({
   workerLeaseGraceMs,
   now,
   log = () => {},
+  services,
+  lockTtlMs: lockTtlMsOverride,
 }: {
   db: Db;
   nodeId: string;
@@ -452,15 +569,60 @@ export function startReconciler({
   workerLeaseGraceMs?: number;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
+  services?: Partial<ReconcileServices>;
+  lockTtlMs?: number;
 }): ReconcilerHandle {
   const owner = randomUUID();
-  const lockTtlMs = Math.max(intervalMs * 3, 5000);
+  const lockTtlMs = lockTtlMsOverride ?? Math.max(intervalMs * 3, 5000);
+  // Refresh well before the lease can expire so one slow reconciliation pass
+  // cannot hand the lock to another API replica mid-tick.
+  const lockHeartbeatMs = Math.max(1, Math.floor(lockTtlMs / 3));
   let stopped = false;
   let holdingLock = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
 
+  const waitForRefresh = async (pending: Promise<void> | null) => {
+    if (pending) await pending.catch(() => {});
+  };
+
   const tick = async () => {
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let refreshInFlight: Promise<void> | null = null;
+    let lockLost = false;
+
+    const stopHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const refreshLock = () => {
+      if (lockLost || refreshInFlight) return;
+      const run = (async () => {
+        try {
+          const renewed = await lock.refresh(owner, lockTtlMs);
+          if (!renewed) {
+            lockLost = true;
+            holdingLock = false;
+            stopHeartbeat();
+            log("reconciler lock lost");
+          }
+        } catch (error) {
+          // A transient refresh failure is retried on the next heartbeat; the
+          // lease may still be held until its TTL expires.
+          log("reconciler lock refresh failed", {
+            name: error instanceof Error ? error.name : "unknown",
+          });
+        }
+      })();
+      refreshInFlight = run;
+      void run.finally(() => {
+        if (refreshInFlight === run) refreshInFlight = null;
+      });
+    };
+
     try {
       if (!holdingLock) {
         holdingLock = await lock.acquire(owner, lockTtlMs);
@@ -471,6 +633,7 @@ export function startReconciler({
         return;
       }
 
+      heartbeatTimer = setInterval(refreshLock, lockHeartbeatMs);
       try {
         const summary = await reconcileOnce({
           db,
@@ -486,13 +649,15 @@ export function startReconciler({
           ingestIdleTimeoutMs,
           workerLeaseTtlMs,
           workerLeaseGraceMs,
+          services,
         });
         if (
           summary.markedLive > 0 ||
           summary.markedEnding > 0 ||
           summary.markedDegraded > 0 ||
           summary.finalized > 0 ||
-          summary.cleanedBindings > 0
+          summary.cleanedBindings > 0 ||
+          summary.orphanedPublishersKicked > 0
         ) {
           log("reconciled stream sessions", { ...summary });
         }
@@ -503,6 +668,8 @@ export function startReconciler({
       holdingLock = false;
       log("reconciler lock failed", { name: error instanceof Error ? error.name : "unknown" });
     } finally {
+      stopHeartbeat();
+      await waitForRefresh(refreshInFlight);
       if (!stopped) {
         timer = setTimeout(() => {
           inFlight = tick();

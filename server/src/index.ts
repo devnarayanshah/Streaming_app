@@ -1,4 +1,4 @@
-import { buildApp } from "./app";
+import { buildApp, MAX_REQUEST_BODY_BYTES } from "./app";
 import { loadConfig } from "./config/env";
 import { createDb } from "./db/client";
 import { startReconciler, type ReconcilerHandle } from "./ingest/reconciler";
@@ -11,7 +11,10 @@ import { startOutboxDispatcher, type OutboxDispatcherHandle } from "./outbox/dis
 import { DrizzleOutboxStore } from "./outbox/drizzle-store";
 import { RedisJobPublisher } from "./outbox/redis-publisher";
 import { createRedis } from "./redis/client";
+import { startRetentionCleanup, type RetentionCleanupHandle } from "./retention/cleanup";
+import { DrizzleRetentionStore } from "./retention/store";
 import { RedisWorkerLeaseStore } from "./workers/lease";
+import { RedisViewerPresenceStore } from "./streams/presence";
 import { closeRedis, createShutdown, installShutdownSignals } from "./shutdown";
 
 const SHUTDOWN_TIMEOUT_MS = 20_000;
@@ -26,6 +29,7 @@ const mediaOutputStore = new RedisMediaOutputStore(redis);
 const mediaProgressStore = new RedisMediaProgressStore(redis);
 const mediaApi = createMediaApi(config.mediaApiUrl);
 const workerLeaseStore = new RedisWorkerLeaseStore(redis);
+const viewerPresenceStore = new RedisViewerPresenceStore(redis);
 
 const app = buildApp({
   db,
@@ -33,9 +37,11 @@ const app = buildApp({
   mediaStore,
   mediaOutputStore,
   workerLeaseStore,
+  viewerPresenceStore,
 }).listen({
   port: config.port,
   hostname: config.host,
+  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
 });
 
 console.log(
@@ -67,6 +73,16 @@ const outboxDispatcher: OutboxDispatcherHandle | null = config.runOutboxDispatch
       store: new DrizzleOutboxStore(db),
       publisher: new RedisJobPublisher(redis),
       intervalMs: config.outboxIntervalMs,
+      log,
+    })
+  : null;
+
+const retentionCleanup: RetentionCleanupHandle | null = config.runRetentionCleanup
+  ? startRetentionCleanup({
+      store: new DrizzleRetentionStore(db),
+      intervalMs: config.retentionCleanupIntervalMs,
+      webhookEventRetentionMs: config.webhookEventRetentionMs,
+      outboxRetentionMs: config.outboxRetentionMs,
       log,
     })
   : null;
@@ -117,6 +133,7 @@ const shutdown = createShutdown({
   steps: [
     { name: "reconciler", run: () => reconciler?.stop() },
     { name: "outbox", run: () => outboxDispatcher?.stop() },
+    { name: "retention", run: () => retentionCleanup?.stop() },
     { name: "http", run: beginHttpDrain },
     { name: "redis", run: () => closeRedis(redis) },
     { name: "postgres", run: () => client.end() },

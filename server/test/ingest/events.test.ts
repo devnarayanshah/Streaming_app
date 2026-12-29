@@ -380,6 +380,9 @@ describe("createIngestEventService", () => {
       async getSessionMediaPath() {
         return boundPath;
       },
+      async refreshSessionMediaPath() {
+        return false;
+      },
       async deleteSessionMediaPath() {},
     };
   }
@@ -477,6 +480,9 @@ describe("createIngestEventService", () => {
       async getSessionMediaPath() {
         throw new Error("redis down");
       },
+      async refreshSessionMediaPath() {
+        return false;
+      },
       async deleteSessionMediaPath() {},
     };
     const serviceWithRedisFailure = createIngestEventService({
@@ -498,6 +504,9 @@ describe("createIngestEventService", () => {
         async getSessionMediaPath() {
           redisCalls += 1;
           return mediaPath;
+        },
+        async refreshSessionMediaPath() {
+          return false;
         },
         async deleteSessionMediaPath() {},
       },

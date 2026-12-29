@@ -7,7 +7,7 @@ const ALLOWED_MEDIA_EXTENSIONS = new Set([".m4s", ".mp4", ".ts"]);
 
 export type VariantSegment = {
   uri: string;
-  durationSeconds: number | null;
+  durationSeconds: number;
 };
 
 export type VariantPlaylist = {
@@ -73,9 +73,9 @@ export function parseVariantPlaylist(text: string): VariantPlaylist | null {
         if (value === null) return null;
         mediaSequence = value;
       } else if (line.startsWith("#EXT-X-TARGETDURATION:")) {
-        const raw = line.slice("#EXT-X-TARGETDURATION:".length).trim();
-        const value = Number(raw);
-        if (!Number.isFinite(value) || value <= 0) return null;
+        const raw = line.slice("#EXT-X-TARGETDURATION:".length);
+        const value = parseIntField(raw, 1);
+        if (value === null) return null;
         targetDurationSeconds = value;
       } else if (line.startsWith("#EXT-X-MAP:")) {
         const uri = parseMapUri(line.slice("#EXT-X-MAP:".length));
@@ -84,22 +84,26 @@ export function parseVariantPlaylist(text: string): VariantPlaylist | null {
       } else if (line === "#EXT-X-ENDLIST") {
         hasEndList = true;
       } else if (line.startsWith("#EXTINF:")) {
-        const raw = line
-          .slice("#EXTINF:".length)
-          .split(",")[0]
-          ?.trim();
-        if (!raw) return null;
-        const value = Number(raw);
-        if (!Number.isFinite(value) || value < 0) return null;
+        if (pendingDuration !== null) return null;
+        const raw = line.slice("#EXTINF:".length);
+        const comma = raw.indexOf(",");
+        if (comma <= 0) return null;
+        const durationText = raw.slice(0, comma).trim();
+        if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(durationText)) return null;
+        const value = Number(durationText);
+        if (!Number.isFinite(value) || value <= 0) return null;
         pendingDuration = value;
       }
       continue;
     }
 
     if (!isSafeVariantMediaFile(line)) return null;
+    if (pendingDuration === null) return null;
     segments.push({ uri: line, durationSeconds: pendingDuration });
     pendingDuration = null;
   }
+
+  if (pendingDuration !== null) return null;
 
   return {
     mediaSequence,

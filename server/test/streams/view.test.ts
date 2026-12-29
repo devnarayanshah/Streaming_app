@@ -43,9 +43,10 @@ describe("toPublicStreamStatus", () => {
 });
 
 describe("toStreamView", () => {
-  test("includes session details while live", () => {
-    const view = toStreamView(stream, session);
+  test("includes session details and viewer count while live", () => {
+    const view = toStreamView(stream, session, 42);
     expect(view.status).toBe("live");
+    expect(view.viewerCount).toBe(42);
     expect(view.session).toEqual({
       id: session.id,
       status: "live",
@@ -55,9 +56,15 @@ describe("toStreamView", () => {
     });
   });
 
-  test("returns a null session and offline status when idle", () => {
+  test("returns a null session, offline status, and zero viewers when idle", () => {
     const view = toStreamView(stream, null);
     expect(view.status).toBe("offline");
+    expect(view.viewerCount).toBe(0);
     expect(view.session).toBeNull();
+  });
+
+  test("preserves an unavailable viewer count as null", () => {
+    const view = toStreamView(stream, session, null);
+    expect(view.viewerCount).toBeNull();
   });
 });

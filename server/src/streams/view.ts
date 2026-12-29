@@ -16,6 +16,7 @@ export type StreamView = {
   channelId: string;
   title: string;
   status: PublicStreamStatus;
+  viewerCount: number | null;
   session: {
     id: string;
     status: StreamSessionStatus;
@@ -28,12 +29,14 @@ export type StreamView = {
 export function toStreamView(
   stream: typeof streams.$inferSelect,
   session: typeof streamSessions.$inferSelect | null,
+  viewerCount: number | null = 0,
 ): StreamView {
   return {
     id: stream.id,
     channelId: stream.channelId,
     title: stream.title,
     status: toPublicStreamStatus(session?.status),
+    viewerCount,
     session: session
       ? {
           id: session.id,

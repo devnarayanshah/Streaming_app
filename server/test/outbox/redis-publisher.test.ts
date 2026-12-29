@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type Redis from "ioredis";
-import { JOB_STREAM_KEY, RedisJobPublisher } from "../../src/outbox/redis-publisher";
+import { JOB_STREAM_KEY, JOB_STREAM_MAX_LEN, RedisJobPublisher } from "../../src/outbox/redis-publisher";
 
 describe("RedisJobPublisher", () => {
   test("publishes jobs to the stream:jobs Redis Stream with a keyless payload", async () => {
@@ -33,6 +33,9 @@ describe("RedisJobPublisher", () => {
     expect(calls).toEqual([
       [
         JOB_STREAM_KEY,
+        "MAXLEN",
+        "~",
+        String(JOB_STREAM_MAX_LEN),
         "*",
         "jobId",
         "42",
@@ -45,6 +48,7 @@ describe("RedisJobPublisher", () => {
       ],
     ]);
     expect(JOB_STREAM_KEY).toBe("stream:jobs");
+    expect(JOB_STREAM_MAX_LEN).toBe(100_000);
     expect(JSON.stringify(calls)).not.toContain("sk_live_");
   });
 });

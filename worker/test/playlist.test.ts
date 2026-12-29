@@ -100,6 +100,39 @@ describe("parseVariantPlaylist", () => {
     ).toBeNull();
   });
 
+  test("rejects media segments without one matching EXTINF and malformed target durations", () => {
+    const invalidPlaylists = [
+      // Segment without a preceding EXTINF.
+      "#EXTM3U\n#EXTINF:2,\nseg_000000.m4s\nseg_000001.m4s\n",
+      "#EXTM3U\nseg_000000.m4s\n",
+      // Dangling EXTINF without a segment.
+      "#EXTM3U\n#EXTINF:2,\n",
+      // Duplicate EXTINF before one segment.
+      "#EXTM3U\n#EXTINF:2,\n#EXTINF:2,\nseg_000000.m4s\n",
+      // Missing comma or empty duration.
+      "#EXTM3U\n#EXTINF:2\nseg_000000.m4s\n",
+      "#EXTM3U\n#EXTINF:,\nseg_000000.m4s\n",
+      // Non-numeric, non-positive, and non-finite durations.
+      "#EXTM3U\n#EXTINF:abc,\nseg_000000.m4s\n",
+      "#EXTM3U\n#EXTINF:-1,\nseg_000000.m4s\n",
+      "#EXTM3U\n#EXTINF:0,\nseg_000000.m4s\n",
+      "#EXTM3U\n#EXTINF:1e3,\nseg_000000.m4s\n",
+      // Target duration must be a positive decimal integer.
+      "#EXTM3U\n#EXT-X-TARGETDURATION:2.5\n#EXTINF:2,\nseg_000000.m4s\n",
+      "#EXTM3U\n#EXT-X-TARGETDURATION:2.0\n#EXTINF:2,\nseg_000000.m4s\n",
+      "#EXTM3U\n#EXT-X-TARGETDURATION:2s\n#EXTINF:2,\nseg_000000.m4s\n",
+    ];
+    for (const playlist of invalidPlaylists) {
+      expect(parseVariantPlaylist(playlist)).toBeNull();
+    }
+
+    expect(
+      parseVariantPlaylist(
+        "#EXTM3U\n#EXTINF:2,segment title with comma\nseg_000000.m4s\n",
+      )?.segments,
+    ).toEqual([{ uri: "seg_000000.m4s", durationSeconds: 2 }]);
+  });
+
   test("recognizes safe media filenames", () => {
     expect(isSafeVariantMediaFile("seg_000001.m4s")).toBe(true);
     expect(isSafeVariantMediaFile("init_0.mp4")).toBe(true);

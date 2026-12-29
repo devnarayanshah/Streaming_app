@@ -72,4 +72,68 @@ describe("createCachedMediaPathLookup", () => {
     });
     expect(await lookup(sessionId)).toBeNull();
   });
+
+  test("evicts the least recently used mapping beyond the entry cap", async () => {
+    let failing = false;
+    const otherA = "11111111-1111-4111-8111-111111111111";
+    const otherB = "22222222-2222-4222-8222-222222222222";
+    const pathA = `live/${"a".repeat(32)}`;
+    const pathB = `live/${"b".repeat(32)}`;
+    const paths = new Map([
+      [otherA, pathA],
+      [otherB, pathB],
+      [sessionId, mediaPath],
+    ]);
+    const lookup = createCachedMediaPathLookup({
+      maxEntries: 2,
+      now: () => 1_000,
+      staleTtlMs: 60_000,
+      async lookup(id) {
+        if (failing) throw new Error("redis down");
+        return paths.get(id) ?? null;
+      },
+    });
+
+    expect(await lookup(otherA)).toBe(pathA);
+    expect(await lookup(otherB)).toBe(pathB);
+    expect(await lookup(otherA)).toBe(pathA);
+    expect(await lookup(sessionId)).toBe(mediaPath);
+
+    failing = true;
+    expect(await lookup(otherA)).toBe(pathA);
+    await expect(lookup(otherB)).rejects.toThrow("redis down");
+  });
+
+  test("treats stale-window hits as recent uses for LRU eviction", async () => {
+    let failing = false;
+    const otherA = "11111111-1111-4111-8111-111111111111";
+    const otherB = "22222222-2222-4222-8222-222222222222";
+    const pathA = `live/${"a".repeat(32)}`;
+    const pathB = `live/${"b".repeat(32)}`;
+    const paths = new Map([
+      [otherA, pathA],
+      [otherB, pathB],
+      [sessionId, mediaPath],
+    ]);
+    const lookup = createCachedMediaPathLookup({
+      maxEntries: 2,
+      now: () => 1_000,
+      staleTtlMs: 60_000,
+      async lookup(id) {
+        if (failing) throw new Error("redis down");
+        return paths.get(id) ?? null;
+      },
+    });
+
+    expect(await lookup(otherA)).toBe(pathA);
+    expect(await lookup(otherB)).toBe(pathB);
+    failing = true;
+    expect(await lookup(otherA)).toBe(pathA);
+    failing = false;
+    expect(await lookup(sessionId)).toBe(mediaPath);
+
+    failing = true;
+    expect(await lookup(otherA)).toBe(pathA);
+    await expect(lookup(otherB)).rejects.toThrow("redis down");
+  });
 });

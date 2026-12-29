@@ -10,9 +10,11 @@ import { createDb } from "../db/client";
 import { channels } from "../db/schema";
 import { createMediaApi } from "../media/client";
 import { RedisMediaOutputStore } from "../media/redis-output-store";
+import { RedisMediaProgressStore } from "../media/redis-progress-store";
 import { RedisMediaStore } from "../media/redis-store";
 import { createRedis } from "../redis/client";
 import { closeRedis } from "../shutdown";
+import { RedisWorkerLeaseStore } from "../workers/lease";
 
 const rotate = process.argv.includes("--rotate");
 const revoke = process.argv.includes("--revoke");
@@ -54,6 +56,8 @@ try {
         action,
         mediaStore: new RedisMediaStore(redis),
         mediaOutputStore: new RedisMediaOutputStore(redis),
+        mediaProgressStore: new RedisMediaProgressStore(redis),
+        workerLeaseStore: new RedisWorkerLeaseStore(redis),
         publisherKicker: mediaApi,
         log: (message, meta) => console.error(message, meta ?? {}),
       });

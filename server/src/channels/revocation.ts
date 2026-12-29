@@ -5,6 +5,7 @@ import type {
   PublisherKickResult,
 } from "../media/client";
 import type { MediaOutputStore } from "../media/output-store";
+import type { MediaProgressStore } from "../media/progress-store";
 import type { MediaStore } from "../media/store";
 import {
   findActiveSessionByChannelId,
@@ -65,6 +66,8 @@ export async function changeChannelStreamKey({
   action,
   mediaStore,
   mediaOutputStore,
+  mediaProgressStore,
+  workerLeaseStore,
   publisherKicker,
   now = () => new Date(),
   log = () => {},
@@ -75,6 +78,8 @@ export async function changeChannelStreamKey({
   action: StreamKeyAction;
   mediaStore: Pick<MediaStore, "getSessionMediaPath" | "deleteSessionMediaPath">;
   mediaOutputStore?: Pick<MediaOutputStore, "deleteSessionOutputPath">;
+  mediaProgressStore?: Pick<MediaProgressStore, "clearSessionProgress">;
+  workerLeaseStore?: { deleteLease(sessionId: string): Promise<void> };
   publisherKicker: MediaPublisherKicker;
   now?: () => Date;
   log?: (message: string, meta?: Record<string, unknown>) => void;
@@ -168,6 +173,21 @@ export async function changeChannelStreamKey({
   for (const sessionId of candidateSessionIds) {
     let cleaned = true;
 
+    // Drop worker ownership before deleting bindings so an in-flight binding
+    // publish/refresh CAS cannot recreate them after cleanup.
+    if (workerLeaseStore) {
+      try {
+        await workerLeaseStore.deleteLease(sessionId);
+      } catch (error) {
+        cleaned = false;
+        log("failed to delete worker lease for changed stream key", {
+          channelId,
+          sessionId,
+          name: errorName(error),
+        });
+      }
+    }
+
     try {
       await mediaStore.deleteSessionMediaPath(sessionId);
     } catch (error) {
@@ -185,6 +205,20 @@ export async function changeChannelStreamKey({
       } catch (error) {
         cleaned = false;
         log("failed to delete media output binding for changed stream key", {
+          channelId,
+          sessionId,
+          name: errorName(error),
+        });
+      }
+    }
+
+    // Progress state is best-effort like the reconciler's cleanup: a failure
+    // is logged but does not keep the whole binding cleanup pending.
+    if (mediaProgressStore) {
+      try {
+        await mediaProgressStore.clearSessionProgress(sessionId);
+      } catch (error) {
+        log("failed to clear media progress for changed stream key", {
           channelId,
           sessionId,
           name: errorName(error),

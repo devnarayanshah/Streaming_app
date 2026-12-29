@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { hashStreamKey } from "../../src/channels/keys";
 import type { Db } from "../../src/db/client";
 import type { MediaApi, MediaPublisherKicker } from "../../src/media/client";
 import type { MediaOutputStore } from "../../src/media/output-store";
 import type { MediaProgressStore } from "../../src/media/progress-store";
-import type { MediaStore } from "../../src/media/store";
+import {
+  SESSION_MEDIA_TTL_SECONDS,
+  type MediaStore,
+} from "../../src/media/store";
 import type { WorkerLeaseInspector } from "../../src/workers/lease";
 import {
   DEFAULT_INGEST_IDLE_TIMEOUT_MS,
@@ -408,6 +412,9 @@ function makeMediaStore(overrides: Partial<MediaStore> = {}): MediaStore {
     async getSessionMediaPath() {
       return null;
     },
+    async refreshSessionMediaPath() {
+      return false;
+    },
     async deleteSessionMediaPath() {},
     ...overrides,
   };
@@ -431,6 +438,7 @@ function makeLeaseInspector(
     async inspect() {
       return { state: "absent", lastSeenAt: null };
     },
+    async deleteLease() {},
     ...overrides,
   };
 }
@@ -534,6 +542,90 @@ function makeLiveDeps(
   return { deps, degraded };
 }
 
+describe("reconcileOnce media binding refresh", () => {
+  test("refreshes the media binding TTL for active valid bindings", async () => {
+    const refreshCalls: Array<{ sessionId: string; ttlSeconds: number }> = [];
+    const { deps } = makeLiveDeps({
+      now: () => fresh,
+      mediaStore: makeMediaStore({
+        async getSessionMediaPath() {
+          return mediaPath;
+        },
+        async refreshSessionMediaPath(id, ttlSeconds) {
+          refreshCalls.push({ sessionId: id, ttlSeconds });
+          return true;
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary).toEqual({
+      checked: 1,
+      markedLive: 0,
+      markedEnding: 0,
+      markedDegraded: 0,
+      finalized: 0,
+      cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
+    });
+    expect(refreshCalls).toEqual([
+      { sessionId, ttlSeconds: SESSION_MEDIA_TTL_SECONDS },
+    ]);
+  });
+
+  test("does not refresh when the binding is missing or malformed", async () => {
+    let refreshCalls = 0;
+    for (const binding of [null, "live/short"]) {
+      const { deps } = makeLiveDeps({
+        now: () => fresh,
+        session: { status: "ingesting" },
+        mediaStore: makeMediaStore({
+          async getSessionMediaPath() {
+            return binding;
+          },
+          async refreshSessionMediaPath() {
+            refreshCalls += 1;
+            return true;
+          },
+        }),
+      });
+
+      const summary = await reconcileOnce(deps);
+      expect(summary.checked).toBe(1);
+    }
+    expect(refreshCalls).toBe(0);
+  });
+
+  test("logs refresh failures and continues reconciliation", async () => {
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const { deps, degraded } = makeLiveDeps({
+      now: () => expired,
+      mediaStore: makeMediaStore({
+        async getSessionMediaPath() {
+          return mediaPath;
+        },
+        async refreshSessionMediaPath() {
+          throw new Error(`redis failed for ${mediaPath}`);
+        },
+      }),
+      log: (message, meta) => logs.push({ message, meta }),
+    });
+
+    const summary = await reconcileOnce(deps);
+    expect(summary.markedDegraded).toBe(1);
+    expect(degraded).toEqual([
+      { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
+    ]);
+    expect(logs).toEqual([
+      {
+        message: "failed to refresh media binding",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+  });
+});
+
 describe("reconcileOnce worker lease detection", () => {
   test("marks a live session degraded when its lease is missing after grace", async () => {
     const { deps, degraded } = makeLiveDeps({
@@ -553,6 +645,7 @@ describe("reconcileOnce worker lease detection", () => {
       markedDegraded: 1,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(degraded).toEqual([
       { sessionId, error: "worker_lease_missing", expected: { attempt: 2 } },
@@ -670,6 +763,7 @@ describe("reconcileOnce worker lease detection", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(pathsGone.degraded).toEqual([]);
   });
@@ -746,6 +840,7 @@ describe("reconcileOnce ingest idle timeout", () => {
       markedDegraded: 0,
       finalized: 1,
       cleanedBindings: 1,
+      orphanedPublishersKicked: 0,
     });
     expect(kickedPaths).toEqual([mediaPath]);
     expect(finalized).toEqual([
@@ -1086,12 +1181,14 @@ describe("reconcileOnce binding cleanup", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(mediaDeleteAttempts).toBe(1);
     expect(outputDeleteAttempts).toBe(1);
     expect(cleaned).toHaveLength(0);
     expect(logs.map((entry) => entry.message)).toEqual([
       "failed to delete media binding",
+      "failed to list MediaMTX paths",
     ]);
 
     const second = await reconcileOnce(deps);
@@ -1099,7 +1196,7 @@ describe("reconcileOnce binding cleanup", () => {
     expect(mediaDeleteAttempts).toBe(2);
     expect(outputDeleteAttempts).toBe(2);
     expect(cleaned).toEqual([{ sessionId, now: fresh }]);
-    expect(mediaApiCalls).toBe(0);
+    expect(mediaApiCalls).toBe(2);
   });
 
   test("leaves cleanup pending when output binding deletion fails after finalize", async () => {
@@ -1175,6 +1272,7 @@ describe("reconcileOnce binding cleanup", () => {
       markedDegraded: 0,
       finalized: 1,
       cleanedBindings: 0,
+      orphanedPublishersKicked: 0,
     });
     expect(mediaDeleteAttempts).toBe(1);
     expect(outputDeleteAttempts).toBe(1);
@@ -1189,10 +1287,61 @@ describe("reconcileOnce binding cleanup", () => {
       markedDegraded: 0,
       finalized: 0,
       cleanedBindings: 1,
+      orphanedPublishersKicked: 0,
     });
     expect(mediaDeleteAttempts).toBe(2);
     expect(outputDeleteAttempts).toBe(2);
     expect(markCleanedCalls).toBe(1);
+  });
+
+  test("keeps cleanup pending and retries when marking bindings cleaned fails", async () => {
+    let marked = false;
+    let markAttempts = 0;
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore(),
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker(),
+      mediaApi: {
+        async listPaths() {
+          return [];
+        },
+      },
+      workerLeaseStore: makeLeaseInspector(),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return marked ? [] : [{ id: sessionId }];
+        },
+        async markSessionBindingsCleaned() {
+          markAttempts += 1;
+          if (markAttempts === 1) throw new Error(`db failed for ${mediaPath}`);
+          marked = true;
+        },
+      },
+    };
+
+    const first = await reconcileOnce(deps);
+    expect(first.cleanedBindings).toBe(0);
+    expect(markAttempts).toBe(1);
+    expect(logs).toEqual([
+      {
+        message: "failed to mark session bindings cleaned",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+
+    const second = await reconcileOnce(deps);
+    expect(second.cleanedBindings).toBe(1);
+    expect(markAttempts).toBe(2);
   });
 
   test("logs a progress clear failure without blocking the cleanup marker", async () => {
@@ -1212,7 +1361,7 @@ describe("reconcileOnce binding cleanup", () => {
       publisherKicker: makeKicker(),
       mediaApi: {
         async listPaths() {
-          throw new Error("MediaMTX should not be called");
+          return [];
         },
       },
       workerLeaseStore: makeLeaseInspector(),
@@ -1237,6 +1386,274 @@ describe("reconcileOnce binding cleanup", () => {
       {
         message: "failed to clear media progress",
         meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+  });
+
+  test("deletes the worker lease before bindings and retries on lease deletion failure", async () => {
+    const events: string[] = [];
+    const cleaned: string[] = [];
+    let leaseDeleteAttempts = 0;
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore({
+        async deleteSessionMediaPath() {
+          events.push("delete-media");
+        },
+      }),
+      mediaOutputStore: makeOutputStore({
+        async deleteSessionOutputPath() {
+          events.push("delete-output");
+        },
+      }),
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker(),
+      mediaApi: {
+        async listPaths() {
+          return [];
+        },
+      },
+      workerLeaseStore: makeLeaseInspector({
+        async deleteLease() {
+          events.push("delete-lease");
+          leaseDeleteAttempts += 1;
+          if (leaseDeleteAttempts === 1) {
+            throw new Error(`redis lease delete failed for ${mediaPath}`);
+          }
+        },
+      }),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return cleaned.length === 0 ? [{ id: sessionId }] : [];
+        },
+        async markSessionBindingsCleaned(_db, id) {
+          events.push("mark-cleaned");
+          cleaned.push(id);
+        },
+      },
+    };
+
+    const first = await reconcileOnce(deps);
+    expect(first.cleanedBindings).toBe(0);
+    expect(cleaned).toEqual([]);
+    expect(events.slice(0, 3)).toEqual([
+      "delete-lease",
+      "delete-media",
+      "delete-output",
+    ]);
+    expect(logs).toEqual([
+      {
+        message: "failed to delete worker lease",
+        meta: { sessionId, name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+
+    const second = await reconcileOnce(deps);
+    expect(second.cleanedBindings).toBe(1);
+    expect(cleaned).toEqual([sessionId]);
+    expect(leaseDeleteAttempts).toBe(2);
+    expect(events.slice(3)).toEqual([
+      "delete-lease",
+      "delete-media",
+      "delete-output",
+      "mark-cleaned",
+    ]);
+  });
+});
+
+describe("reconcileOnce orphaned publisher cleanup", () => {
+  const channelId = "22222222-2222-4222-8222-222222222222";
+  const streamKey = "a".repeat(32);
+
+  function makeOrphanDeps(overrides: Partial<ReconcileDeps> = {}) {
+    const kickedPaths: string[] = [];
+    const logs: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+    const deps: ReconcileDeps = {
+      db: {} as Db,
+      nodeId: "media-1",
+      now: () => fresh,
+      ingestIdleTimeoutMs: DEFAULT_INGEST_IDLE_TIMEOUT_MS,
+      mediaStore: makeMediaStore(),
+      mediaProgressStore: makeProgressStore(),
+      publisherKicker: makeKicker({
+        async kickPublishers(path) {
+          kickedPaths.push(path);
+          return { matched: 1, kicked: 1, failed: 0 };
+        },
+      }),
+      mediaApi: {
+        async listPaths() {
+          return [{ name: mediaPath, ready: true, inboundBytes: 128 }];
+        },
+      },
+      workerLeaseStore: makeLeaseInspector(),
+      log: (message, meta) => logs.push({ message, meta }),
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash(_db, keyHash) {
+          expect(keyHash).toBe(hashStreamKey(streamKey));
+          return channelId;
+        },
+        async findActiveSessionByChannelId() {
+          return null;
+        },
+        ...overrides.services,
+      },
+      ...overrides,
+    };
+    return { deps, kickedPaths, logs };
+  }
+
+  test("kicks a revoked-key path that has no active session binding", async () => {
+    const { deps, kickedPaths, logs } = makeOrphanDeps();
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(1);
+    expect(kickedPaths).toEqual([mediaPath]);
+    expect(logs).toEqual([]);
+  });
+
+  test("does not kick a path claimed by a session created after the active snapshot", async () => {
+    const { deps, kickedPaths } = makeOrphanDeps({
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash() {
+          return channelId;
+        },
+        async findActiveSessionByChannelId() {
+          return { id: sessionId, ingestNode: "media-1" };
+        },
+      },
+    });
+    deps.mediaStore = makeMediaStore({
+      async getSessionMediaPath() {
+        return mediaPath;
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(0);
+    expect(kickedPaths).toEqual([]);
+  });
+
+  test("kicks a path whose channel now points to a different bound path", async () => {
+    const otherSession = "44444444-4444-4444-8444-444444444444";
+    const otherPath = `live/sk_live_${"b".repeat(32)}`;
+    const { deps, kickedPaths } = makeOrphanDeps({
+      mediaApi: {
+        async listPaths() {
+          return [
+            { name: otherPath, ready: true, inboundBytes: 64 },
+            { name: mediaPath, ready: true, inboundBytes: 32 },
+          ];
+        },
+      },
+      services: {
+        async listActiveSessions() {
+          return [
+            {
+              id: otherSession,
+              channelId,
+              status: "live",
+              attempt: 1,
+              startedAt,
+              endingAt: null,
+              lastEventAt: null,
+            },
+          ];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash() {
+          return channelId;
+        },
+        async findActiveSessionByChannelId() {
+          return { id: otherSession, ingestNode: "media-1" };
+        },
+        async markSessionEnding() {
+          return false;
+        },
+      },
+    });
+    deps.mediaStore = makeMediaStore({
+      async getSessionMediaPath() {
+        return otherPath;
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(1);
+    expect(kickedPaths).toEqual([mediaPath]);
+  });
+
+  test("skips the kick when path ownership cannot be checked", async () => {
+    const { deps, kickedPaths, logs } = makeOrphanDeps({
+      services: {
+        async listActiveSessions() {
+          return [];
+        },
+        async listSessionsPendingBindingCleanup() {
+          return [];
+        },
+        async findChannelIdByKeyHash() {
+          throw new Error(`db failed for ${mediaPath}`);
+        },
+      },
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(0);
+    expect(kickedPaths).toEqual([]);
+    expect(logs).toEqual([
+      {
+        message: "failed to check MediaMTX path ownership",
+        meta: { name: "Error" },
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(mediaPath);
+  });
+
+  test("logs bounded metadata when kicking an orphaned publisher fails", async () => {
+    const { deps, logs } = makeOrphanDeps({
+      publisherKicker: makeKicker({
+        async kickPublishers() {
+          return { matched: 1, kicked: 0, failed: 1 };
+        },
+      }),
+    });
+
+    const summary = await reconcileOnce(deps);
+
+    expect(summary.orphanedPublishersKicked).toBe(0);
+    expect(logs).toEqual([
+      {
+        message: "failed to kick orphaned publisher",
+        meta: { kicked: 0, failed: 1 },
       },
     ]);
     expect(JSON.stringify(logs)).not.toContain(mediaPath);

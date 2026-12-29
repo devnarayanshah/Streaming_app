@@ -5,6 +5,9 @@ export type OriginConfig = {
   host: string;
   redisUrl: string;
   hlsRoot: string;
+  playbackTokenSecret: string;
+  playbackCookieSameSite: "lax" | "strict" | "none";
+  playbackCookieSecure: boolean;
   corsOrigins: string[];
 };
 
@@ -19,10 +22,31 @@ function hasProtocol(value: string, protocols: string[]): boolean {
   }
 }
 
+function isBareHttpOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
 const httpUrlSchema = z
   .string()
   .refine((value) => hasProtocol(value, ["http:", "https:"]), "must be an http(s) URL")
   .transform(stripTrailingSlashes);
+
+const httpOriginSchema = z
+  .string()
+  .refine(isBareHttpOrigin, "must be a bare http(s) origin")
+  .transform((value) => new URL(value).origin);
 
 const redisUrlSchema = z.string().refine(
   (value) => hasProtocol(value, ["redis:", "rediss:"]),
@@ -39,7 +63,7 @@ const csvOriginsSchema = z.preprocess(
       .filter(Boolean)
       .map(stripTrailingSlashes);
   },
-  z.array(httpUrlSchema).min(1).default(["http://localhost:3000"]),
+  z.array(httpOriginSchema).min(1).default(["http://localhost:3000"]),
 );
 
 const envSchema = z.object({
@@ -50,7 +74,27 @@ const envSchema = z.object({
   HOST: z.preprocess(emptyToUndefined, z.string().min(1).default("0.0.0.0")),
   REDIS_URL: redisUrlSchema,
   HLS_ROOT: z.preprocess(emptyToUndefined, z.string().min(1).default("/hls")),
+  PLAYBACK_TOKEN_SECRET: z.string().min(32, "must be at least 32 characters"),
+  PLAYBACK_COOKIE_SAMESITE: z.preprocess(
+    emptyToUndefined,
+    z.enum(["lax", "strict", "none"]).default("lax"),
+  ),
+  PLAYBACK_COOKIE_SECURE: z.preprocess(
+    emptyToUndefined,
+    z.enum(["true", "false"]).default("false"),
+  ),
   CORS_ORIGINS: csvOriginsSchema,
+}).superRefine((value, ctx) => {
+  if (
+    value.PLAYBACK_COOKIE_SAMESITE === "none" &&
+    value.PLAYBACK_COOKIE_SECURE !== "true"
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["PLAYBACK_COOKIE_SECURE"],
+      message: "must be true when PLAYBACK_COOKIE_SAMESITE is none",
+    });
+  }
 });
 
 export function loadOriginConfig(
@@ -70,6 +114,9 @@ export function loadOriginConfig(
     host: value.HOST,
     redisUrl: value.REDIS_URL,
     hlsRoot: value.HLS_ROOT,
+    playbackTokenSecret: value.PLAYBACK_TOKEN_SECRET,
+    playbackCookieSameSite: value.PLAYBACK_COOKIE_SAMESITE,
+    playbackCookieSecure: value.PLAYBACK_COOKIE_SECURE === "true",
     corsOrigins: value.CORS_ORIGINS,
   };
 }

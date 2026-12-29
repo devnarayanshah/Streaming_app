@@ -11,5 +11,8 @@ export function sessionMediaKey(sessionId: string): string {
 export interface MediaStore {
   setSessionMediaPath(sessionId: string, mediaPath: string, ttlSeconds: number): Promise<void>;
   getSessionMediaPath(sessionId: string): Promise<string | null>;
+  // Extends the TTL only when the binding still exists. Never recreates it,
+  // so a refresh racing with session cleanup cannot resurrect a deleted key.
+  refreshSessionMediaPath(sessionId: string, ttlSeconds: number): Promise<boolean>;
   deleteSessionMediaPath(sessionId: string): Promise<void>;
 }

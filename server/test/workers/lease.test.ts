@@ -184,6 +184,20 @@ describe("RedisWorkerLeaseStore", () => {
     expect(calls[0]?.script).not.toContain("SET");
   });
 
+  test("deletes a finalized session's lease without touching the seen marker", async () => {
+    const deleted: string[] = [];
+    const redis = {
+      async del(key: string) {
+        deleted.push(key);
+        return 1;
+      },
+    } as unknown as Redis;
+    const store = new RedisWorkerLeaseStore(redis);
+
+    await store.deleteLease(sessionId);
+    expect(deleted).toEqual([workerLeaseKey(sessionId)]);
+  });
+
   test("rejects malformed lease inspection responses", async () => {
     const malformed = fakeRedis([
       ["bad"],

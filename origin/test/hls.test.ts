@@ -125,6 +125,15 @@ describe("response helpers", () => {
     expect(cacheControlFor("seg.mp4", { workerOutput: true })).toBe(
       "public, max-age=31536000, immutable",
     );
+    expect(cacheControlFor("index.m3u8", { authenticated: true })).toBe(
+      "no-cache, no-store, must-revalidate",
+    );
+    expect(cacheControlFor("seg.mp4", { authenticated: true })).toBe(
+      "private, max-age=300",
+    );
+    expect(
+      cacheControlFor("seg.mp4", { workerOutput: true, authenticated: true }),
+    ).toBe("private, max-age=31536000, immutable");
   });
 });
 

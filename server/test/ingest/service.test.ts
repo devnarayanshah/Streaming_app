@@ -49,6 +49,9 @@ function fakeMediaStore(overrides: Partial<MediaStore> = {}) {
     async getSessionMediaPath() {
       return null;
     },
+    async refreshSessionMediaPath() {
+      return false;
+    },
     async deleteSessionMediaPath(id) {
       deleteCalls.push(id);
     },

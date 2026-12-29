@@ -12,7 +12,7 @@ The app is:
 - **`worker/`** — Bun FFmpeg worker: consumes `stream:jobs`, probes sources, builds the H.264/AAC ladder, publishes the master playlist/output binding, and sweeps old HLS output
 - **`origin/`** — Bun HLS origin resolving `/hls/<sessionId>/...` through Redis and serving files from the shared HLS volume
 - **Postgres 17** — durable state
-- **Redis 7** — session-to-media mappings, outbox/transcode stream, worker leases/fencing, and output bindings
+- **Redis 7** — session-to-media mappings, outbox/transcode stream, worker leases/fencing, output bindings, and viewer presence
 
 Next.js and Elysia stay out of the media path — they do not ingest, transcode, or serve
 video segments.
@@ -69,7 +69,7 @@ ports, so you can run either one — or both at once.
 cp .env.example .env
 ```
 
-Generate five secrets and put them in `.env`:
+Generate six secrets and put them in `.env`:
 
 ```bash
 openssl rand -hex 32   # POSTGRES_PASSWORD
@@ -77,6 +77,7 @@ openssl rand -hex 32   # REDIS_PASSWORD
 openssl rand -hex 32   # MEDIA_HOOK_SECRET
 openssl rand -hex 32   # MEDIA_EVENT_SECRET
 openssl rand -hex 32   # WORKER_HOOK_SECRET
+openssl rand -hex 32   # PLAYBACK_TOKEN_SECRET
 ```
 
 Set `UID` and `GID` to your host user so bind-mounted files stay editable:
@@ -121,6 +122,7 @@ make dev-down      # stop just the dev profile
 make prod-down     # stop just the prod profile
 make down          # stop everything, keep data
 make clean         # stop everything and delete volumes (DB + deps)
+make validate      # shell syntax + Compose config (placeholder env if unset)
 ```
 
 > The app services are behind Compose profiles, so a bare `docker compose up`
@@ -151,7 +153,9 @@ the Compose networks (`app-network` for frontend/backend/media/worker, `data-net
 for Postgres/Redis/origin/worker). MediaMTX's RTSP (8554), API (9997), metrics (9998),
 and HLS listener (8888) are never host-mapped; the origin is the only HLS
 listener viewers use. Dev and prod use different host ports, so both profiles
-can run side by side.
+can run side by side. App services and Postgres/Redis set
+`no-new-privileges:true`; the Redis healthcheck passes the password through
+`REDISCLI_AUTH` rather than the `redis-cli` command line.
 
 The data network is deliberately **not** `internal: true`. Docker does not
 publish ports for containers attached only to an internal network, which made
@@ -172,11 +176,15 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `POSTGRES_USER` | yes | — | Database user |
 | `POSTGRES_PASSWORD` | yes | — | Database password |
 | `REDIS_PASSWORD` | yes | — | Redis `requirepass` value |
-| `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL |
+| `MEDIA_HOOK_SECRET` | yes | — | Shared secret appended to MediaMTX's auth-hook URL; the hook also requires a private-network peer |
 | `MEDIA_EVENT_SECRET` | yes | — | Shared HMAC secret for signed MediaMTX lifecycle events (min 32 chars) |
 | `MEDIA_EVENT_REPLAY_WINDOW_MS` | no | `60000` | Signed hook timestamp replay window (1000–300000 ms) |
 | `MEDIA_EVENT_TIMEOUT_SECONDS` | no | `3` | MediaMTX shipper per-attempt `wget` timeout in seconds |
 | `WORKER_HOOK_SECRET` | yes | — | Shared secret sent in `x-worker-secret` for internal worker lease/heartbeat/release routes |
+| `PLAYBACK_TOKEN_SECRET` | yes | — | Shared HMAC secret for signed playback tokens (API mints, origin verifies; min 32 chars) |
+| `PLAYBACK_TOKEN_TTL_MS` | no | `120000` | Playback token lifetime (10000–3600000 ms) |
+| `PLAYBACK_COOKIE_SAMESITE` | no | `lax` | Origin playback-cookie `SameSite` (`lax`, `strict`, or `none`) |
+| `PLAYBACK_COOKIE_SECURE` | no | `false` | Adds `Secure` to the playback cookie; required when `SameSite=none` |
 | `NEXT_PUBLIC_API_URL` | no | `http://localhost:8000` | API URL used by the browser in dev |
 | `PROD_NEXT_PUBLIC_API_URL` | no | `http://localhost:8001` | API URL baked into the prod frontend build |
 | `DEV_FRONTEND_PORT` | no | `3000` | Host port for the dev frontend |
@@ -203,13 +211,17 @@ All variables live in the root `.env` (Compose loads it automatically). See
 | `OUTBOX_POLL_INTERVAL_MS` | no | `1000` | Outbox dispatcher poll interval |
 | `WORKER_LEASE_TTL_MS` | no | `15000` | Redis worker lease TTL refreshed by heartbeats |
 | `WORKER_LEASE_GRACE_MS` | no | `30000` | Extra time the reconciler waits after a worker lease disappears before marking a live session `degraded` |
+| `RUN_RETENTION_CLEANUP` | no | `true` | Enables the backend's bounded Postgres retention cleanup scheduler |
+| `RETENTION_CLEANUP_INTERVAL_MS` | no | `3600000` | Delay between retention cleanup ticks (hourly by default) |
+| `WEBHOOK_EVENT_RETENTION_MS` | no | `2592000000` | Delete processed `webhook_events` older than 30 days |
+| `OUTBOX_RETENTION_MS` | no | `604800000` | Delete terminal (`published_at`/`failed_at`) `outbox` rows older than 7 days |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | no | `ffmpeg` / `ffprobe` | Worker binaries inside the container |
 | `HLS_SEGMENT_DURATION_SECONDS` / `HLS_PLAYLIST_SIZE` / `HLS_RETENTION_SEGMENTS` | no | `2` / `30` / `10` | Worker segment length, live playlist window, and extra segments kept on disk |
 | `SWEEPER_INTERVAL_MS` / `ATTEMPT_RETENTION_MS` / `SESSION_RETENTION_MS` / `TEMP_FILE_MAX_AGE_MS` | no | `15000` / `300000` / `1800000` / `600000` | Worker output cleanup schedule and retention windows |
 | `MIN_FREE_DISK_BYTES` | no | `1073741824` | Worker disk watermark (1 GiB); triggers aggressive sweeps and gates new encoder runs |
 | `ENCODER_MAX_RESTARTS` / `ENCODER_RESTART_BACKOFF_MS` / `ENCODER_RESTART_MAX_BACKOFF_MS` / `HEALTHY_RUN_MS` | no | `5` / `1000` / `15000` / `60000` | FFmpeg supervisor restart/backoff policy |
 | `PROBE_TIMEOUT_MS` / `PROBE_ATTEMPTS` / `PLAYLIST_POLL_INTERVAL_MS` / `PROGRESS_LOG_INTERVAL_MS` | no | `10000` / `5` / `1000` / `10000` | Preflight and progress polling |
-| `CONSUMER_BLOCK_MS` / `RECLAIM_MIN_IDLE_MS` / `OUTPUT_TTL_SECONDS` | no | `5000` / `60000` / `604800` | Stream consumer blocking/reclaim and `hls:output:<sessionId>` TTL |
+| `CONSUMER_BLOCK_MS` / `RECLAIM_MIN_IDLE_MS` / `OUTPUT_TTL_SECONDS` | no | `5000` / `60000` / `604800` | Stream consumer blocking/reclaim and `hls:output:<sessionId>` TTL (refreshed by the worker every third of the TTL while it holds the lease) |
 | `CORS_ORIGINS` / `PROD_CORS_ORIGINS` | no | `http://localhost:3000` / `3001` | Origin allowlists for API + HLS origin |
 | `UID` | no | `1000` | Host user id for dev bind mounts |
 | `GID` | no | `1000` | Host group id for dev bind mounts |
@@ -222,10 +234,14 @@ Inside Compose, the backend also receives `DATABASE_URL`, `REDIS_URL`,
 `http://media-prod:9997`), `MEDIA_NODE_ID` (`media-dev` / `media-prod`),
 `MEDIA_EVENT_SECRET`, `MEDIA_EVENT_REPLAY_WINDOW_MS`, `RUN_RECONCILER=true`,
 `RUN_OUTBOX_DISPATCHER=true`, `INGEST_IDLE_TIMEOUT_MS`, `WORKER_LEASE_TTL_MS`,
-and `WORKER_LEASE_GRACE_MS`. The media services receive
+`WORKER_LEASE_GRACE_MS`, `RUN_RETENTION_CLEANUP`,
+`RETENTION_CLEANUP_INTERVAL_MS`, `WEBHOOK_EVENT_RETENTION_MS`,
+`OUTBOX_RETENTION_MS`, `PLAYBACK_TOKEN_SECRET`, and
+`PLAYBACK_TOKEN_TTL_MS`. The media services receive
 `MEDIA_EVENT_URL` (`http://backend-dev:8000/internal/hooks/ingest` or the prod
 equivalent) and `MEDIA_EVENT_SECRET`. The origin receives
-`REDIS_URL`, `HLS_ROOT=/hls`, and
+`REDIS_URL`, `HLS_ROOT=/hls`, `PLAYBACK_TOKEN_SECRET`,
+`PLAYBACK_COOKIE_SAMESITE`, `PLAYBACK_COOKIE_SECURE`, and
 `CORS_ORIGINS`. The worker receives `REDIS_URL`, `WORKER_API_URL`,
 `WORKER_HOOK_SECRET`, `WORKER_ID` (`worker-dev` / `worker-prod`),
 `HLS_ROOT=/hls`, `MEDIA_RTSP_BASE_URL` (`rtsp://media-dev:8554` or
@@ -382,16 +398,26 @@ docker run --rm --network host \
 ## API
 
 The backend is an Elysia app on Bun. Validation uses Zod; errors use a
-consistent JSON shape.
+consistent JSON shape. The production server passes the 16 KiB body cap to
+Bun as `maxRequestBodySize` in addition to the app-level body checks. Request
+bodies are read with a strict `Content-Length` check (malformed values return
+`400`, oversized declared or chunked bodies return `413`) and fatal UTF-8
+decoding. The API and origin apply `x-content-type-options: nosniff`,
+`x-frame-options: DENY`, and `referrer-policy: no-referrer` to success, error,
+validation, preflight, and early-rejection responses. `CORS_ORIGINS` in both
+services accepts only bare `http`/`https` origins with no path, query,
+fragment, or embedded credentials; values are canonicalized to their URL
+origin.
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness (`{"status":"ok"}`, no DB dependency) |
 | `GET` | `/ready` | Readiness (checks Postgres) |
 | `POST` | `/api/streams` | Create/update the bootstrap channel's stream; returns `streamId`, `channelId`, `title`, `watchPath`, `createdAt` |
-| `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), active session, renditions |
-| `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or `{"status":"live","url":".../<sessionId>/master.m3u8","expiresAt":null}` when the worker output binding is active, otherwise `index.m3u8` |
-| `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (publish key validation, private-IP rules) |
+| `GET` | `/api/streams/:id` | Stream status (`offline`, `live`, etc.), approximate `viewerCount` (`null` if presence lookup fails), active session, renditions |
+| `GET` | `/api/streams/:id/playback` | `{"status":"offline"}` or a live session's `url` (worker `master.m3u8` when the output binding is active, otherwise `index.m3u8`), `expiresAt` ISO timestamp, and session-bound `token` |
+| `POST` | `/api/streams/:id/viewers/heartbeat` | Body `{"viewerId":"<uuid>"}`; records a viewer heartbeat while the stream is live/degraded and returns `{"ok":true,"viewerCount":N}` |
+| `POST` | `/internal/mediamtx/auth?secret=...` | MediaMTX auth hook (shared secret + private-network peer, publish key validation, private-IP rules) |
 | `POST` | `/internal/hooks/ingest` | Signed lifecycle events from MediaMTX (`x-event-timestamp` + `x-event-signature`, idempotent by `eventId`) |
 | `POST` | `/internal/workers/lease` | Acquire/renew an idempotent worker lease for a session/attempt; returns a fencing token |
 | `POST` | `/internal/workers/heartbeat` | Renew a worker lease; stale fencing tokens return `409 lease_lost` |
@@ -406,8 +432,11 @@ endpoint keys leases by `worker:lease:<sessionId>` with a monotonic
 `worker:fence:<sessionId>` counter in Redis and updates a
 `worker:lease-seen:<sessionId>` activity timestamp atomically in the same Lua
 scripts. Acquire rejects missing/inactive sessions, attempt mismatches, and
-conflicting workers; the lease TTL is `WORKER_LEASE_TTL_MS`. The non-mutating
-status check verifies the exact owner/attempt/fence without extending the TTL,
+conflicting workers; it re-checks session state after taking the Redis lease
+and releases the lease before rejecting if finalization, key revocation, or an
+attempt change committed concurrently. The lease TTL is
+`WORKER_LEASE_TTL_MS`. The non-mutating status check verifies the exact
+owner/attempt/fence without extending the TTL,
 then conditionally updates `live|degraded -> degraded` with a bounded error code
 (`preflight_rejected`, `probe_failed`, or `transcoder_failed`). The reconciler
 also inspects each live session's lease and marks `live -> degraded` with
@@ -435,6 +464,44 @@ resolves the channel through the key hash, finds the active session, and
 requires its Redis media binding to match the event path before changing
 lifecycle state.
 
+Viewer presence is approximate and never written to Postgres. The player sends
+a UUID viewer ID to `POST /api/streams/:id/viewers/heartbeat` every 15 seconds
+(TTL 30 seconds). Heartbeats are accepted only while the active session is
+`live` or `degraded`; otherwise the endpoint returns `409 stream_not_live`
+(`404 stream_not_found` for an unknown stream, `400 invalid_request` for
+invalid input, `503 presence_unavailable` when Redis fails). Each heartbeat
+runs an atomic Lua update on the Redis sorted set
+`presence:viewers:<streamId>`: expired members are pruned, the viewer is
+scored with its expiry timestamp, the set is capped at 100,000 viewers per
+stream (evicting least-recently-seen entries), and the key TTL is 60 seconds.
+`GET /api/streams/:id` returns the active count via `ZCOUNT` as `viewerCount`
+(`0` while offline/ending, `null` if presence cannot be read); failure logs
+contain only the stream ID and error name, never the viewer ID. Counts are
+best-effort, can be spoofed by clients, and must not be used for
+authorization.
+
+Playback access is signed. `GET /api/streams/:id/playback` returns a
+short-lived token (`v1.<payload>.<hmac>`, HMAC-SHA256 over the session UUID and
+expiry using `PLAYBACK_TOKEN_SECRET`). The player exchanges it with the origin
+at `POST /hls/<sessionId>/token` in a JSON body `{"token":"..."}`; the origin
+verifies the signature, expiry, and session match, then sets an `HttpOnly`
+cookie scoped to `Path=/hls/<sessionId>` (`SameSite` and `Secure` are
+configurable). Every playlist/segment request requires a valid session cookie
+or receives `403` with `no-store` before Redis or disk is touched; missing or
+ended session mappings still return `404`. Tokens are never accepted in URLs
+or logged. The token lifetime defaults to 120 seconds; after expiry the client
+calls the playback API again and re-exchanges. Cross-origin players must send
+credentials (`hls.js` `xhrSetup` with `withCredentials = true`, native
+`crossOrigin="use-credentials"`); use `PLAYBACK_COOKIE_SAMESITE=none` with
+`PLAYBACK_COOKIE_SECURE=true` when frontend and origin are cross-site. With a
+CDN in front, forward the cookie without putting it in cache keys or logs (or
+enforce equivalent signed-cookie validation at the CDN). Authenticated origin
+segment responses use `private` cache headers (`max-age=300` for Phase 1,
+`max-age=31536000, immutable` for worker output) while playlists and errors
+stay `no-store`, so browsers may cache segments without shared caches storing
+cookie-gated media. The origin also sends the baseline security headers on
+every media, preflight, health, and error response.
+
 The stream API is keyed to the seeded bootstrap channel for now; there is no
 auth or channel/stream CRUD yet. Stream keys are created, rotated, or revoked
 with the seed script (see below). Rotation prints the raw key once with the
@@ -452,12 +519,14 @@ cd server && bun run db:seed -- --revoke
 Rotation/revocation revokes the key and ends the channel's active session
 (`offline`, `error=stream_key_revoked`) in one Postgres transaction. The seed
 CLI then asks MediaMTX's control API (`MEDIA_API_URL`) to kick matching RTMP/SRT
-publishers and deletes the session's Redis media/output bindings. If MediaMTX
-or Redis is unreachable, the CLI prints a warning and exits non-zero; kick the
-publisher manually through MediaMTX if needed, and the reconciler retries
-binding cleanup via `bindings_deleted_at`. When MediaMTX runs in Compose, run
-the seed command inside `backend-dev`/`backend-prod` (or point both
-`REDIS_URL` and `MEDIA_API_URL` at the reachable services).
+publishers, deletes the session worker lease and Redis media/output bindings,
+and clears progress state best-effort. If MediaMTX
+or Redis is unreachable, the CLI prints a warning and exits non-zero; the
+reconciler retries binding cleanup via `bindings_deleted_at` and its per-node
+MediaMTX sweep kicks any path left unbound by the revoked session after
+rechecking current channel/session/binding ownership. When MediaMTX runs in
+Compose, run the seed command inside `backend-dev`/`backend-prod` (or point
+both `REDIS_URL` and `MEDIA_API_URL` at the reachable services).
 
 Example request flow:
 
@@ -468,19 +537,48 @@ curl -X POST http://localhost:8000/api/streams \
 curl http://localhost:8000/api/streams/<STREAM_ID>/playback
 ```
 
+The live response includes a short-lived `token`. HLS requests need the
+origin-issued cookie exchange (the cookie file holds a bearer token, so keep
+it private and delete it when done):
+
+```bash
+PLAYBACK=$(curl -sS http://localhost:8000/api/streams/<STREAM_ID>/playback)
+TOKEN=$(printf '%s' "$PLAYBACK" | jq -r .token)
+SESSION_ID=$(printf '%s' "$PLAYBACK" | jq -r '.url' | awk -F/ '{print $(NF-1)}')
+curl -sS -o /dev/null -c /tmp/hls-cookies \
+  -H 'content-type: application/json' -H 'origin: http://localhost:3000' \
+  -d "{\"token\":\"$TOKEN\"}" \
+  "http://localhost:8080/hls/$SESSION_ID/token"
+curl -i -b /tmp/hls-cookies "http://localhost:8080/hls/$SESSION_ID/index.m3u8"
+rm -f /tmp/hls-cookies
+```
+
 The server reads `PORT` (default `8000`), `HOST` (default `0.0.0.0`), and the
 env vars shown in `server/.env.example`. Publish validation enforces one active
 session per channel, rejects bad/revoked keys (including a key revoked under
 the channel lock before session creation) with 401, returns 409 for a duplicate
-publisher, and binds `hls:session:<sessionId>` in Redis with a TTL. After
+publisher, and binds `hls:session:<sessionId>` in Redis with a 7-day TTL. The
+reconciler refreshes that TTL on every pass for active sessions with a valid
+binding via a non-creating Redis `EXPIRE`, so streams longer than 7 days stay
+addressable without racing cleanup into a resurrected key; refresh failures are
+logged with only the session ID and error name. After
 binding it re-checks that the session is still active; if a concurrent
 revocation ended it, the binding is removed and the publish is rejected with
 401. Rotating or revoking a key while a publisher is live ends that session
-`offline` with `stream_key_revoked`, kicks its RTMP/SRT connection, and
-removes both Redis bindings.
+`offline` with `stream_key_revoked`, kicks its RTMP/SRT connection, deletes
+the session worker lease, clears progress state best-effort, and removes the
+media and output Redis bindings. The reconciler additionally sweeps MediaMTX
+paths on its node that are not bound to an active session, rechecking current
+channel/session/binding ownership before kicking, so a publish auth hook that
+finished just after the revocation kick cannot leave an orphaned publisher
+running. Ownership lookup failures skip the path and log only a bounded error
+name; kick failures log only `{kicked, failed}` counts, never the path or key.
 If a publisher reconnects while the channel's previous session is `ending`
-within `RECONNECT_GRACE_MS`, the API resumes that session instead of returning
-409; a fresh session is created only after the grace window expires.
+within `RECONNECT_GRACE_MS`, the API locks the active session row `FOR UPDATE`
+and refreshes `ending_at` only while it is still `ending` with the same
+timestamp; a concurrent lifecycle event that resumes or finalizes the session
+wins instead of leaving a stale `ending_at` on a `live`/`offline` row. A fresh
+session is created only after the grace window expires.
 
 The reconciler also tracks MediaMTX path `inboundBytes` (falling back to the
 deprecated `bytesReceived`) for ready `live` and `degraded` sessions. It stores
@@ -495,7 +593,18 @@ progress-store read errors
 never guess idle and are logged with bounded metadata only (session ID plus
 error name/counts, never the media path or key). Binding cleanup removes the
 progress key best-effort; a clear failure is logged without blocking
-`bindings_deleted_at`.
+`bindings_deleted_at`, while a failed cleanup marker update keeps cleanup
+pending for retry. The reconciler lists MediaMTX paths with paginated
+`/v3/paths/list` calls (`page=0..`, 1000 per page, stopping at `pageCount` or a
+short page and capped at 100 pages) on every tick, including ticks with no
+active sessions; malformed responses fail with a generic
+error that never echoes a path or key. If MediaMTX is unreachable while active
+sessions exist, the tick fails so they are left untouched for retry; with no
+active sessions it logs `failed to list MediaMTX paths` with only the error
+name and returns after pending binding cleanup. While a tick is running, its Redis
+compare-and-expire lease is refreshed every third of the lease TTL without
+overlapping refreshes; a refresh error is retried, and a lost lease stops
+refreshing and skips release so the next tick must reacquire it.
 
 When a signed lifecycle event moves a session `ingesting -> live` (the
 per-node reconciler remains the fallback for missed hooks), it inserts a
@@ -504,11 +613,24 @@ deduplicated in `webhook_events`. The outbox payload contains only IDs,
 attempt, and ingest node — never the stream key.
 An outbox dispatcher claims pending rows with `FOR UPDATE SKIP LOCKED` and
 publishes them to the Redis Stream `stream:jobs`; delivery is at-least-once
-and workers deduplicate via their session/attempt lease. Transient publish or
-validation failures retry with exponential backoff (`1s` base, `60s` cap, `10`
+and workers deduplicate via their session/attempt lease. Each publish applies
+approximate `MAXLEN ~ 100000` retention so the stream stays bounded.
+Transient publish or validation failures retry with exponential backoff (`1s`
+base, `60s` cap, `10`
 attempts); permanent `invalid_payload` failures and exhausted rows are
 dead-lettered (`failed_at`) and skipped so they cannot block later jobs.
 Resuming an `ending` session does not enqueue a second job.
+
+A bounded retention cleanup scheduler runs in the backend (hourly by default,
+disabled with `RUN_RETENTION_CLEANUP=false`). It deletes processed
+`webhook_events` older than `WEBHOOK_EVENT_RETENTION_MS` (default 30 days) and
+terminal `outbox` rows whose `published_at` or `failed_at` is older than
+`OUTBOX_RETENTION_MS` (default 7 days). Each table is drained independently in
+batches of 1,000 rows claimed with `FOR UPDATE SKIP LOCKED`, capped at 50
+batches per table per tick; pending outbox rows and unprocessed webhook events
+are never deleted. One table's failure logs only its step name and error name
+without skipping the other table, and shutdown stops the scheduler and waits
+for an in-flight tick.
 
 A fake worker exercises the full contract locally:
 
@@ -538,9 +660,18 @@ same stream and writes actual HLS:
   audio-only sources, and synthesizes silent stereo audio for video-only ones.
 - Writes each encoder run to `/hls/<sessionId>/<run>/<variant>/` and atomically
   publishes `/hls/<sessionId>/master.m3u8` referencing only ready variants.
+  Variant playlists are validated strictly before publishing: every segment
+  needs exactly one preceding `#EXTINF` with a comma and a positive finite
+  duration, and `#EXT-X-TARGETDURATION` must be a positive decimal integer.
 - Publishes `hls:output:<sessionId>` = `worker/<sessionId>/<run>` through a Lua
   CAS against the current lease owner/attempt/fence after a fresh heartbeat
   renewal; the origin serves worker paths only when that binding validates.
+  While the worker holds the lease it refreshes the binding TTL every third of
+  `OUTPUT_TTL_SECONDS` (including the previous run's binding while a restarted
+  run has not published yet), aborting `lease_lost` if the CAS rejects the
+  refresh. Transient failures and skipped lease renewals retry with short
+  bounded backoff (`1s` base, doubling, capped at `30s` or the refresh
+  interval); a successful refresh restores the normal cadence.
 - Restarts failed FFmpeg processes in a new run directory with bounded
   exponential backoff, releases the lease and clears an owned output binding on
   permanent failure, and uses a periodic sweeper to remove expired segments,
@@ -594,16 +725,22 @@ ordering, and `bindings_deleted_at` for binding cleanup retries), `outbox`
 (atomically written `transcode.start` jobs, with `next_attempt_at` retry
 scheduling and `failed_at` dead-letter marker), `webhook_events` (signed hook
 dedupe/audit with sanitized payloads and no raw path/stream key), and
-`recordings` for later phases.
-Session status moves `ingesting -> live` via signed lifecycle hooks or the
-per-node reconciler fallback, `live|degraded -> degraded` via a lease-fenced
+`recordings` for later phases. `webhook_events(processed_at)` is indexed for
+retention cleanup, and the partial index
+`stream_sessions_pending_cleanup_idx` on `(ingest_node, ended_at)` backs the
+reconciler's pending binding-cleanup query for terminal sessions with
+`bindings_deleted_at` null. Session status moves `ingesting -> live` via signed
+lifecycle hooks or the per-node reconciler fallback, `live|degraded ->
+degraded` via a lease-fenced
 worker terminal-failure report, and `live|degraded -> ending -> live` resumes
 within the grace window or is finalized `offline|errored` after it; the Redis
 mapping is removed when a
-session finalizes, and failures deleting media/output bindings are retried on
-later reconcile passes (even with no active sessions or MediaMTX down) until
-both deletions succeed. The worker output binding `hls:output:<sessionId>` is
-removed when the session has no active worker.
+session finalizes, and failures deleting the worker lease or media/output
+bindings are retried on later reconcile passes (even with no active sessions or
+MediaMTX down) until all deletions succeed. Cleanup deletes
+`worker:lease:<sessionId>` before the bindings so a late worker publish/refresh
+CAS cannot recreate them. The worker output binding `hls:output:<sessionId>`
+is removed when the session has no active worker.
 
 ### Redis
 
@@ -612,12 +749,16 @@ docker compose --profile dev exec redis \
   sh -c 'redis-cli -a "$REDIS_PASSWORD" ping'
 ```
 
-Live Redis state: `hls:session:<sessionId>` (internal ingest path, TTL),
-`hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL),
+Live Redis state: `hls:session:<sessionId>` (internal ingest path, 7-day TTL
+refreshed by the reconciler for active valid bindings),
+`hls:output:<sessionId>` (`worker/<sessionId>/<run>` output binding, TTL
+refreshed by the lease-owning worker every third of `OUTPUT_TTL_SECONDS`,
+with short bounded retries on transient failures),
 `ingest:progress:<sessionId>` (MediaMTX inbound byte counter and last
 advancement timestamp for idle-publisher detection, 24h refreshed TTL),
-`reconciler:stream-sessions:<mediaNodeId>` (reconciler lock), `stream:jobs`
-(transcode command stream consumed by group `workers`),
+`reconciler:stream-sessions:<mediaNodeId>` (compare-and-expire reconciler lock,
+refreshed during long ticks), `stream:jobs` (transcode command stream consumed
+by group `workers`, approximate `MAXLEN ~ 100000`),
 `worker:lease:<sessionId>` / `worker:fence:<sessionId>` (worker ownership TTL
 and monotonic fencing counter), and `worker:lease-seen:<sessionId>` (last
 lease acquire/renew/release timestamp for reconciler crash detection, 1h TTL).
@@ -766,12 +907,17 @@ version:
   through Redis and serving the shared HLS volume with CORS/range/cache rules.
   Always sends `Vary: Origin`; when an output lookup fails it falls back to the
   Phase 1 media binding and returns 503 only if both lookup paths fail.
-  CDN in front in production. Segments never go through the API; the stream
-  key never appears in playback URLs.
+  Exchanges API-minted playback tokens for `HttpOnly` session-path cookies and
+  rejects unauthorized media requests with `403`. Its Redis-outage fallback
+  cache is bounded and LRU; authenticated segment responses are `private`.
+  CDN in front in production.
+  Segments never go through the API; the stream key never appears in playback
+  URLs and the token never appears in URLs or logs.
 - **FFmpeg worker (`worker/`)** — one supervised encoder per live session,
   reads the stream over RTSP with `ffprobe` preflight, writes the capped HLS
   ladder (fMP4, 2s segments) into per-run directories on the same local disk as
-  its origin, publishes `hls:output:<sessionId>`, and sweeps old output.
+  its origin, publishes and periodically refreshes `hls:output:<sessionId>`,
+  and sweeps old output.
 - **Postgres** — durable state (channels, streams, sessions, keys, sanitized
   webhook events, outbox).
 - **Redis** — live state, `stream:jobs` transcode command stream, worker
@@ -781,7 +927,7 @@ Two rules drive the design:
 
 1. **Keep existing media independent of the control plane.** If the API or
    Postgres is down, active playback and media processes keep running; if
-   Redis drops briefly, the origin falls back to a bounded local mapping cache.
+   Redis drops briefly, the origin falls back to a bounded local LRU mapping cache.
    New publishes/reconnects and new transcode jobs wait for the control plane.
    Signed lifecycle hooks drive `ingesting -> live -> ending -> offline` with
    webhook dedupe and a reconnect grace window, while the per-node reconciler
@@ -813,6 +959,9 @@ codecs, queue, storage, LL-HLS) are in
 One GitHub Actions workflow lives in `.github/workflows/ci.yml`. It runs on
 every push, pull request, and manual dispatch:
 
+- **Validate** — `make validate` runs shell script syntax (`sh -n`) and
+  `docker compose --profile dev --profile prod config --quiet` (using
+  placeholder values for unset required env vars); all other jobs depend on it
 - **Client** — install, `bun run lint`, `bun run typecheck`, `bun run build`
 - **Server** — install, `bun run typecheck`, `bun test`, start the API with
   smoke-test env and check `/health`
@@ -827,6 +976,7 @@ Dockerfiles still build.
 Run the same checks before pushing:
 
 ```bash
+make validate
 cd client && bun run lint && bun run typecheck && bun run build
 cd server && bun run typecheck && bun test
 cd origin && bun run typecheck && bun test
@@ -850,7 +1000,7 @@ cd worker && bun run typecheck && bun test
 - [x] Redis session mapping + per-node reconciler (`ingesting -> live -> offline|errored`) with compare-and-expire lease
 - [x] Signed lifecycle hooks (HMAC/timestamp, `webhook_events` dedupe, event shipper, custom media image; reconciler safety net)
 - [x] MediaMTX 1.23 in Compose (RTMP/SRT, built-in fMP4 HLS passthrough, auth hook, internal API/metrics)
-- [x] Session-scoped HLS origin (Redis lookup, CORS, HEAD/range, cache headers, bounded outage cache)
+- [x] Session-scoped HLS origin (Redis lookup, CORS, HEAD/range, cache headers, bounded LRU outage cache, `private` authenticated segment caching)
 - [x] End-to-end RTMP and SRT verification in dev and prod profiles
 - [x] GitHub Actions CI for lint, typecheck, tests, build, and Docker image builds
 - [x] Architecture, production, and live-pipeline design docs
@@ -882,13 +1032,14 @@ cd worker && bun run typecheck && bun test
 - [x] Phase 1 session state machine with reconciler and idempotent transitions
 - [x] Reconnect grace window, outbox dispatcher, and worker lease/fencing contract (fake worker)
 - [x] Signed ingest hooks + webhook dedupe
-- [ ] Viewer status/counts via Redis (no DB writes per viewer)
+- [x] Viewer presence/count via Redis heartbeat (`GET /api/streams/:id` `viewerCount`; no DB writes per viewer)
+- [x] Bounded Postgres retention cleanup for processed `webhook_events` and terminal `outbox` rows (hourly scheduler, skip-locked batches, independent table failures)
 
 **Phase 4 — interactivity and low latency**
 
 - [ ] LL-HLS packager path (or WebRTC if sub-second is a requirement)
 - [ ] Chat over WebSocket + Redis pub/sub
-- [ ] Signed playback cookies/tokens
+- [x] Signed playback tokens and HttpOnly origin cookie exchange/verification (player integration pending)
 - [ ] Continuous recording upload to MinIO/S3
 
 **Later**
@@ -922,8 +1073,9 @@ Before exposing it publicly:
 - Put a reverse proxy with TLS in front of the API and origin; do not expose
   Postgres, Redis, MediaMTX's internal RTSP/API/metrics/HLS ports, or the raw
   origin unless the CDN needs it.
-- Use real secrets (all five: Postgres, Redis, media hook, media event secret,
-  worker hook) and Docker secrets instead of plain env vars.
+- Use real secrets (all six: Postgres, Redis, media hook, media event secret,
+  worker hook, and playback token secret) and Docker secrets instead of plain
+  env vars.
 - Remove host port mappings for Postgres and Redis; separate dev and prod
   databases/volumes.
 - Sweep old MediaMTX `/hls/live` files on the media/origin node (the worker

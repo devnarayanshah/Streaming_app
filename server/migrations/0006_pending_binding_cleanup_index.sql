@@ -1,0 +1,1 @@
+CREATE INDEX "stream_sessions_pending_cleanup_idx" ON "stream_sessions" USING btree ("ingest_node","ended_at") WHERE status in ('offline','errored') and bindings_deleted_at is null;

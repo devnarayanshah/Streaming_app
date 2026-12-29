@@ -114,6 +114,11 @@ export const streamSessions = pgTable(
     uniqueIndex("stream_sessions_one_active_idx")
       .on(table.channelId)
       .where(sql`status in ('ingesting','transcoding','live','degraded','ending')`),
+    index("stream_sessions_pending_cleanup_idx")
+      .on(table.ingestNode, table.endedAt)
+      .where(
+        sql`status in ('offline','errored') and bindings_deleted_at is null`,
+      ),
     check(
       "stream_sessions_status_check",
       sql`status in ('ingesting','transcoding','live','degraded','ending','offline','errored')`,
@@ -131,7 +136,10 @@ export const webhookEvents = pgTable(
     receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
     processedAt: timestamp("processed_at", { withTimezone: true, mode: "date" }),
   },
-  (table) => [index("webhook_events_received_idx").on(table.receivedAt)],
+  (table) => [
+    index("webhook_events_received_idx").on(table.receivedAt),
+    index("webhook_events_processed_idx").on(table.processedAt),
+  ],
 );
 
 export const outbox = pgTable(
